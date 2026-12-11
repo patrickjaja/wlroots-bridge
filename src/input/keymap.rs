@@ -18,8 +18,11 @@
 //! Key-spec grammar (matches the JS `combo.split("+")`):
 //!   spec        := token ("+" token)*
 //!   token       := modifier | keyname
-//!   modifier    := "ctrl" | "control" | "alt" | "shift"
-//!                | "super" | "meta" | "cmd" | "command"   (cmd/meta/command -> super)
+//!   modifier    := "ctrl" | "control" | "lctrl" | "lcontrol" | "rctrl" | "rcontrol"
+//!                | "alt" | "option" | "shift" | "lshift" | "rshift"
+//!                | "super" | "meta" | "cmd" | "command" | "win" | "windows"
+//!                (cmd/meta/command/win/windows -> super, option -> alt,
+//!                 l/r variants fold into the one modifier)
 //!   keyname     := one of the CU_KEY_NAMES entries, OR a single literal char.
 //! Matching is case-insensitive; the base key is the last non-modifier token.
 
@@ -34,9 +37,12 @@ pub struct KeySpec {
 }
 
 /// Modifier tokens (lowercased) recognized at the front of a key spec.
-/// `cmd`/`command`/`meta` normalize to `super`.
+/// `cmd`/`command`/`meta`/`win`/`windows` normalize to `super`, `option` to
+/// `alt`; the left/right `ctrl`/`control`/`shift` variants fold into the one
+/// modifier.
 pub const MODIFIER_TOKENS: &[&str] = &[
-    "ctrl", "control", "alt", "shift", "super", "meta", "cmd", "command",
+    "ctrl", "control", "lctrl", "lcontrol", "rctrl", "rcontrol", "alt", "option", "shift",
+    "lshift", "rshift", "super", "meta", "cmd", "command", "win", "windows",
 ];
 
 /// CU key-name -> X11 keysym-name table, extracted from `_mapKey`.
@@ -47,6 +53,7 @@ pub const CU_KEY_NAMES: &[(&str, &str)] = &[
     ("return", "Return"),
     ("backspace", "BackSpace"),
     ("delete", "Delete"),
+    ("del", "Delete"),
     ("escape", "Escape"),
     ("esc", "Escape"),
     ("tab", "Tab"),
@@ -141,7 +148,7 @@ fn normalize_token(token: &str) -> String {
         .collect()
 }
 
-/// True if `token` names a modifier. `cmd`/`command`/`meta`/`super` all count.
+/// True if `token` names a modifier (any `MODIFIER_TOKENS` entry, any case).
 pub fn is_modifier(token: &str) -> bool {
     MODIFIER_TOKENS.contains(&normalize_token(token).as_str())
 }
@@ -149,10 +156,10 @@ pub fn is_modifier(token: &str) -> bool {
 /// Canonical X11 keysym-name for a modifier token (`ctrl` -> `Control_L`, ...).
 fn modifier_keysym_name(token: &str) -> Option<&'static str> {
     match normalize_token(token).as_str() {
-        "ctrl" | "control" => Some("Control_L"),
-        "alt" => Some("Alt_L"),
-        "shift" => Some("Shift_L"),
-        "super" | "meta" | "cmd" | "command" => Some("Super_L"),
+        "ctrl" | "control" | "lctrl" | "lcontrol" | "rctrl" | "rcontrol" => Some("Control_L"),
+        "alt" | "option" => Some("Alt_L"),
+        "shift" | "lshift" | "rshift" => Some("Shift_L"),
+        "super" | "meta" | "cmd" | "command" | "win" | "windows" => Some("Super_L"),
         _ => None,
     }
 }
@@ -1213,5 +1220,88 @@ mod tests {
         assert_eq!(modifier_evdev_code(&km, "cmd").unwrap(), km.super_code);
         assert_eq!(modifier_evdev_code(&km, "super").unwrap(), km.super_code);
         assert!(modifier_evdev_code(&km, "a").is_err());
+    }
+
+    /// Alias token -> canonical modifier it must behave as.
+    const MODIFIER_ALIASES: &[(&str, &str)] = &[
+        ("win", "super"),
+        ("windows", "super"),
+        ("option", "alt"),
+        ("lctrl", "ctrl"),
+        ("lcontrol", "ctrl"),
+        ("rctrl", "ctrl"),
+        ("rcontrol", "ctrl"),
+        ("lshift", "shift"),
+        ("rshift", "shift"),
+    ];
+
+    #[test]
+    fn modifier_aliases_resolve_like_their_canonical_name() {
+        for (alias, canonical) in MODIFIER_ALIASES {
+            assert!(is_modifier(alias), "{alias} should be a modifier");
+            assert_eq!(
+                keysym_name(alias).unwrap(),
+                keysym_name(canonical).unwrap(),
+                "{alias} should map like {canonical}"
+            );
+            assert_eq!(
+                keysym_for_name(alias).unwrap(),
+                keysym_for_name(canonical).unwrap(),
+                "{alias} keysym should equal {canonical}"
+            );
+        }
+    }
+
+    #[test]
+    fn modifier_aliases_stay_modifiers_in_a_chord() {
+        for (alias, _) in MODIFIER_ALIASES {
+            let spec = parse_spec(&format!("{alias}+d")).unwrap();
+            assert_eq!(spec.modifiers, vec![*alias], "{alias}+d");
+            assert_eq!(spec.base, "d", "{alias}+d");
+        }
+        let spec = parse_spec("win+d").unwrap();
+        assert_eq!(keysym_name(&spec.modifiers[0]).unwrap(), "Super_L");
+        let spec = parse_spec("rctrl+lshift+option+tab").unwrap();
+        assert_eq!(spec.modifiers, vec!["rctrl", "lshift", "option"]);
+        assert_eq!(spec.base, "tab");
+    }
+
+    #[test]
+    fn modifier_aliases_ignore_case_and_spaces() {
+        for token in [
+            "Win", "WINDOWS", " Option ", "LCtrl", "RControl", "LShift", "rSHIFT",
+        ] {
+            assert!(is_modifier(token), "{token:?} should be a modifier");
+        }
+        let spec = parse_spec(" Win + D ").unwrap();
+        assert_eq!(spec.modifiers, vec!["Win"]);
+        assert_eq!(spec.base, "D");
+        assert_eq!(keysym_name(" Option ").unwrap(), "Alt_L");
+    }
+
+    #[test]
+    fn del_is_delete() {
+        assert_eq!(keysym_name("del").unwrap(), "Delete");
+        assert_eq!(keysym_name("DEL").unwrap(), keysym_name("delete").unwrap());
+        assert_eq!(
+            keysym_for_name("del").unwrap(),
+            keysym_for_name("delete").unwrap()
+        );
+        assert!(!is_modifier("del"));
+        let spec = parse_spec("ctrl+alt+del").unwrap();
+        assert_eq!(spec.modifiers, vec!["ctrl", "alt"]);
+        assert_eq!(spec.base, "del");
+    }
+
+    #[test]
+    fn modifier_evdev_code_maps_aliases() {
+        let km = generate_keymap(&[keysym_for_char('x').unwrap()]);
+        for (alias, canonical) in MODIFIER_ALIASES {
+            assert_eq!(
+                modifier_evdev_code(&km, alias).unwrap(),
+                modifier_evdev_code(&km, canonical).unwrap(),
+                "{alias}"
+            );
+        }
     }
 }

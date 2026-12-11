@@ -56,6 +56,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **More key names.** `key-sequence` and `hold-key` accept the key names the
+  Claude Desktop key parser accepts: `win` and `windows` (as `super`),
+  `option` (as `alt`), `lctrl`, `lcontrol`, `rctrl`, `rcontrol` (as `ctrl`),
+  `lshift`, `rshift` (as `shift`) and `del` (as `delete`). The left and right
+  variants press the one left-hand modifier.
 - **`overlay` (optional contract addition).** A long-running subcommand that
   draws Claude Desktop's Computer Use glow and drawn cursor on a click-through
   wlr-layer-shell surface (namespace `claude-cu-overlay`), through the shared
