@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **More secret labels withhold their value** (`cu-atspi` f5da3a9): the shared
+  rule covers codes, keys, credentials and "password" in more languages, so
+  more `ax-find` elements report `value_redacted: true`. The JSON schema is
+  unchanged.
 - **Accessibility commands use the shared `cu-atspi` flags** (36f727a):
   `ax-find` and `ax-action` gain the crate's features (window refs, deadline,
   root and skeleton walks, `--expect-json`, `ensure-*`, `scroll-to`,
