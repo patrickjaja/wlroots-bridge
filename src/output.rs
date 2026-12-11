@@ -253,8 +253,8 @@ pub struct DoctorReport {
 pub struct DoctorCapabilities {
     /// `overlay` can draw here: `zwlr_layer_shell_v1` is advertised.
     pub overlay: bool,
-    /// `wp_alpha_modifier_v1`: overlay fades, glow pulse, zero-cost capture
-    /// hide (without it: instant show/hide, static glow).
+    /// `wp_alpha_modifier_v1`: overlay fades, zero-cost capture hide
+    /// (without it: instant show/hide).
     pub overlay_alpha_modifier: bool,
     /// `wp_fractional_scale_manager_v1` + `wp_viewporter`: crisp overlay at
     /// fractional scales (without them: integer-scale buffers).

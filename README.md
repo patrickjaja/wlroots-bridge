@@ -140,7 +140,7 @@ instead (one object per line, see their sections).
 | `session-start` / `session-end` / `forget-session` | No-ops (`session-start` -> `{"ok":true,"session":"noop"}`; the others report `ended:false, daemon:"none"`) |
 | `ax-find` / `ax-action` / `ax-enable` / `ax-restore` / `ax-features` | Optional accessibility (AT-SPI) commands from the contract; `ax-features` prints the implemented feature list (JSON) and needs no session |
 | `abort-watch` | Long-running Escape watcher (optional contract addition, sway and Hyprland): JSON lines on stdout, `suspend` / `resume` on stdin |
-| `overlay` | Long-running Computer Use glow + drawn cursor on a click-through layer surface (optional contract addition, any compositor with wlr-layer-shell): JSON lines both ways |
+| `overlay` | Long-running Computer Use edge indicator + drawn cursor on a click-through layer surface (optional contract addition, any compositor with wlr-layer-shell): JSON lines both ways |
 
 ```sh
 wlroots-bridge doctor
@@ -169,10 +169,11 @@ negative values.
 
 ## Computer Use overlay (`overlay`, optional contract addition)
 
-`overlay` draws Claude Desktop's Computer Use glow and drawn cursor (rim,
-arrow, press ring) on a full-output wlr-layer-shell surface on the `overlay`
-layer: always on top, fully click-through (empty input region, no keyboard
-interactivity), namespace `claude-cu-overlay`. The renderer, the JSON-lines
+`overlay` draws Claude Desktop's Computer Use edge indicator (one static 4 px
+rim in rgb(198,97,63), no blur or pulse; `look: "rim"` adds the arrow and press
+ring) on a full-output wlr-layer-shell surface on the `overlay` layer: always
+on top, fully click-through (empty input region, no keyboard interactivity),
+namespace `claude-cu-overlay`. The renderer, the JSON-lines
 protocol (protocol 1: `show` / `move` / `glide` / `jump` / `press` / `look` /
 `hide` / `capture` in, `ready` / `outputs` / `shown` / `hidden` / `ack` /
 `error` out), the exit codes and the parent-death handling are the shared
@@ -189,7 +190,7 @@ touches the virtual pointer, the virtual keyboard or screencopy.
 - `doctor` reports `capabilities: {overlay, overlay_alpha_modifier,
   overlay_fractional_scale}`: `overlay` = `zwlr_layer_shell_v1` is advertised
   (sway, Hyprland, niri, river, labwc, ...); the other two say whether fades /
-  the glow pulse and crisp fractional-scale buffers are available (the overlay
+  capture hides and crisp fractional-scale buffers are available (the overlay
   works without them, see cu-overlay's fallbacks).
 
 Screenshots with the overlay up:

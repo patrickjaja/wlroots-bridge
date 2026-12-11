@@ -621,7 +621,7 @@ cu-overlay's README.
 unreachable), from the registry sweep it already does (no extra round trip):
 
 - `overlay`: `zwlr_layer_shell_v1` is advertised;
-- `overlay_alpha_modifier`: plus `wp_alpha_modifier_v1` (fades, glow pulse);
+- `overlay_alpha_modifier`: plus `wp_alpha_modifier_v1` (fades, capture hide);
 - `overlay_fractional_scale`: plus `wp_fractional_scale_manager_v1` and
   `wp_viewporter` (crisp buffers at fractional scales).
 

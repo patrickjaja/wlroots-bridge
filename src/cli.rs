@@ -21,7 +21,7 @@ pub enum Command {
     /// Long-running Computer Use overlay (optional contract addition): JSON lines,
     /// commands on stdin, events on stdout. Needs wlr-layer-shell.
     ///
-    /// Draws Claude's glow and drawn cursor on a click-through wlr-layer-shell
+    /// Draws Claude's edge indicator and drawn cursor on a click-through wlr-layer-shell
     /// surface (namespace `claude-cu-overlay`), cu-overlay protocol 1. stdout
     /// carries protocol lines only; diagnostics go to stderr. Exit 0 on stdin
     /// EOF or the parent's death (CLAUDE_CU_PARENT_PID, else the direct

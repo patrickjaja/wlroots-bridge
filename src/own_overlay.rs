@@ -1,6 +1,6 @@
 //! Masked captures look through the caller's own Computer Use overlay.
 //!
-//! `wlroots-bridge overlay` (cu-overlay) draws Claude's glow and drawn cursor
+//! `wlroots-bridge overlay` (cu-overlay) draws Claude's edge indicator and drawn cursor
 //! on a full-output, click-through layer surface on the overlay level, with
 //! the layer-shell namespace [`OVERLAY_NAMESPACE`]. Hyprland's mask
 //! ([`crate::mask`]) cuts every level 2/3 layer surface out of the kept

@@ -78,7 +78,7 @@ pub struct Globals {
     pub outputs: Vec<BoundGlobal>,
     /// `zwlr_layer_shell_v1`: what the `overlay` subcommand draws with.
     pub layer_shell: Option<BoundGlobal>,
-    /// `wp_alpha_modifier_v1`: overlay fades, glow pulse, capture hide.
+    /// `wp_alpha_modifier_v1`: overlay fades, capture hide.
     pub alpha_modifier: Option<BoundGlobal>,
     /// `wp_fractional_scale_manager_v1`: crisp overlay at fractional scales.
     pub fractional_scale: Option<BoundGlobal>,
