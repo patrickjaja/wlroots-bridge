@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`quick-write` only copied the text after another program had turned the
+  desktop's accessibility switch off.** With `--ax-lease` every hold looks at the
+  switch and turns it on again, and a probe that found nothing is repeated once
+  after that.
 - **Hyprland: a request of exactly 1023 bytes, or a multiple, no longer stops the
   desktop for 1.5 s** (`abort-watch` and everything else that talks to
   Hyprland). Hyprland waited for the rest of the request.

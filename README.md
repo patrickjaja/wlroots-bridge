@@ -285,7 +285,8 @@ on Wayland. One process per app run; protocol 1, JSON lines,
 Anything else (niri, river, other Hyprland versions) gets one `unavailable` line with the reason and exit 0.
 
 - After `ready` the process has only looked. `{"op":"activate"}` takes the
-  accessibility lease and the clipboard and allows the other requests;
+  accessibility lease (`--ax-lease`; a hold turns the switch on again when another
+  program turned it off) and the clipboard and allows the other requests;
   `{"op":"deactivate"}` gives everything back. Before that only `probe` and
   `recheck` work. An app that only wants to know what is possible changes nothing.
 - Keys the user bound in the compositor's configuration are refused

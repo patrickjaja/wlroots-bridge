@@ -268,6 +268,13 @@ fn start_time(pid: u32) -> Option<u64> {
 /// There while the process is active.
 type SharedClipboard = Arc<Mutex<Option<Arc<Clipboard>>>>;
 
+/// Those of the running `activate`.
+type SharedHolds = Arc<Mutex<lease::Holds>>;
+
+fn holds_of(shared: &SharedHolds) -> lease::Holds {
+    shared.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// Requests that wait for other programs, one after the other.
 struct Worker {
     windows: Arc<dyn Windows>,
@@ -277,6 +284,7 @@ struct Worker {
     target: Arc<AtomicU64>,
     round: SharedRound,
     keymaps: Arc<Keymaps>,
+    holds: SharedHolds,
 }
 
 /// The user's keyboard layouts. An input method such as fcitx5 types through a
@@ -363,7 +371,13 @@ impl Worker {
                     });
                 }
                 let target = self.target.load(Ordering::SeqCst);
-                probe::probe(&*self.windows, self.own_pid, &self.hud, target)?
+                probe::probe(
+                    &self.windows,
+                    self.own_pid,
+                    &self.hud,
+                    target,
+                    &holds_of(&self.holds),
+                )?
             }
             Request::Paste { hwnd } => match self.paste(hwnd, asked, round)? {
                 Ok(()) => json!({ "pasted": true }),
@@ -540,6 +554,8 @@ struct App {
     rounds: u32,
     clipboard: SharedClipboard,
     lease: Option<lease::Lease>,
+    /// Told of every hold that begins.
+    holds: SharedHolds,
     /// It could not be given back yet: `tick` does it.
     lease_left: bool,
     /// [`Self::round`] for the worker.
@@ -591,7 +607,12 @@ impl App {
     fn apply_since(&mut self, todo: Vec<Do>, at: Instant) {
         for d in todo {
             match d {
-                Do::Emit(e) => self.out.event(&e),
+                Do::Emit(e) => {
+                    if matches!(e, Event::Hold { down: true, .. }) {
+                        holds_of(&self.holds).begin();
+                    }
+                    self.out.event(&e);
+                }
                 Do::Watch(held) => {
                     if let Err(e) = self.backend.watch(&held, at) {
                         // Its end could be missed: no hold rather than one
@@ -886,7 +907,9 @@ impl App {
         self.lease_left = false;
         // Sweeps a lease that a killed process left, before ours is taken.
         self.caps.field = probe::field_available();
-        self.lease = self.args.ax_lease.then(lease::Lease::take);
+        let holds = lease::Holds::default();
+        *self.holds.lock().unwrap_or_else(|p| p.into_inner()) = holds.clone();
+        self.lease = self.args.ax_lease.then(|| lease::Lease::take(holds));
         let clipboard =
             crate::ax::with_deadline(Duration::from_millis(1500), || Some(Clipboard::start()))
                 .unwrap_or_else(|| Err(anyhow!("the compositor does not answer")))
@@ -1580,6 +1603,7 @@ fn serve(args: &QuickWriteArgs) -> Result<ExitCode> {
     let clipboard = SharedClipboard::default();
     let round = SharedRound::default();
     let keymaps = Arc::new(Keymaps::default());
+    let holds = SharedHolds::default();
     let worker = Worker {
         windows: windows.clone(),
         clipboard: clipboard.clone(),
@@ -1588,6 +1612,7 @@ fn serve(args: &QuickWriteArgs) -> Result<ExitCode> {
         target: target.clone(),
         round: round.clone(),
         keymaps: keymaps.clone(),
+        holds: holds.clone(),
     };
     if !starting.done() {
         // The process is ending.
@@ -1605,6 +1630,7 @@ fn serve(args: &QuickWriteArgs) -> Result<ExitCode> {
         rounds: 0,
         clipboard,
         lease: None,
+        holds,
         lease_left: false,
         shared_round: round,
         keymaps,
