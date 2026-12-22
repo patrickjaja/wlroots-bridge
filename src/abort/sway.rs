@@ -8,8 +8,11 @@
 //! fires for another device, so the bridge's own `wlr_virtual_keyboard_v1`
 //! (a separate input device) cannot trigger it: `syntheticSafe: true`.
 //!
-//! sway has no non-consuming `bindsym`: while armed, Escape on a physical
-//! keyboard is consumed by sway (the focused app does not get it).
+//! Whether the focused app still gets Escape depends on keyboard grouping.
+//! By default sway puts every keyboard into a group and handles its keys
+//! twice: a device-scoped bind runs for the device, the group then passes the
+//! key on, so the app gets it. With `seat * keyboard_grouping none` there is
+//! no second pass and sway consumes Escape while armed (measured on 1.12).
 //!
 //! - New keyboard (`input` `added`): bound too.
 //! - `reload` (`workspace` event `reload`): sway rebuilt its config and
@@ -49,7 +52,7 @@ use serde_json::{Value, json};
 
 use super::swayconf::{self, Env, Finding};
 use super::{Debounce, MARKER, Probe, Record, log};
-use crate::ax::{IPC_TIMEOUT, i3_frame};
+use crate::ax::i3_frame;
 
 // ------------------------------------------------------------- i3-ipc
 
@@ -61,6 +64,7 @@ pub const GET_INPUTS: u32 = 100;
 pub const EVENT_BIT: u32 = 0x8000_0000;
 pub const EV_WORKSPACE: u32 = EVENT_BIT;
 pub const EV_MODE: u32 = EVENT_BIT | 2;
+pub const EV_WINDOW: u32 = EVENT_BIT | 3;
 pub const EV_BINDING: u32 = EVENT_BIT | 5;
 pub const EV_SHUTDOWN: u32 = EVENT_BIT | 6;
 pub const EV_INPUT: u32 = EVENT_BIT | 0x15;
@@ -73,19 +77,14 @@ pub const QUIRK_WINDOW: Duration = Duration::from_millis(100);
 /// Upper bound for reading the sway config (GET_CONFIG + includes).
 const CONFIG_DEADLINE: Duration = Duration::from_secs(2);
 
-fn connect(path: &Path) -> std::io::Result<UnixStream> {
-    let s = UnixStream::connect(path)?;
-    s.set_read_timeout(Some(IPC_TIMEOUT))?;
-    s.set_write_timeout(Some(IPC_TIMEOUT))?;
-    Ok(s)
-}
+pub(crate) use crate::ax::connect;
 
-fn send(s: &mut UnixStream, ty: u32, payload: &[u8]) -> std::io::Result<()> {
+pub(crate) fn send(s: &mut UnixStream, ty: u32, payload: &[u8]) -> std::io::Result<()> {
     s.write_all(&i3_frame(ty, payload))
 }
 
 /// One message (reply or event): (type, JSON body).
-fn recv(s: &mut UnixStream) -> Result<(u32, Value)> {
+pub(crate) fn recv(s: &mut UnixStream) -> Result<(u32, Value)> {
     let mut head = [0u8; 14];
     s.read_exact(&mut head)?;
     if &head[..6] != b"i3-ipc" {
@@ -105,7 +104,7 @@ fn recv(s: &mut UnixStream) -> Result<(u32, Value)> {
 }
 
 /// One request on a fresh connection (1.5 s timeouts each way).
-fn request(path: &Path, ty: u32, payload: &str) -> Result<Value> {
+pub(crate) fn request(path: &Path, ty: u32, payload: &str) -> Result<Value> {
     let mut s = connect(path).context("connect SWAYSOCK")?;
     send(&mut s, ty, payload.as_bytes())?;
     let (rty, v) = recv(&mut s)?;
@@ -116,7 +115,10 @@ fn request(path: &Path, ty: u32, payload: &str) -> Result<Value> {
 }
 
 /// `RUN_COMMAND`: one result per `;`-separated command.
-fn run_commands(path: &Path, cmds: &str) -> Result<Vec<std::result::Result<(), String>>> {
+pub(crate) fn run_commands(
+    path: &Path,
+    cmds: &str,
+) -> Result<Vec<std::result::Result<(), String>>> {
     let v = request(path, RUN_COMMAND, cmds)?;
     let list = v
         .as_array()
@@ -737,12 +739,21 @@ impl Core {
     }
 }
 
-/// The user's bare Escape bindings in sway's default mode, bounded in time
-/// (GET_CONFIG has its own timeouts; reading includes is local file I/O).
+/// The user's bare Escape bindings in sway's default mode.
 fn user_escape_bindings(sock: &Path) -> Result<Vec<Finding>> {
+    read_config(sock, swayconf::scan)
+}
+
+/// Run `scan` (`swayconf::scan` or a variant) over the config sway loaded,
+/// bounded in time (GET_CONFIG has its own timeouts; reading includes is
+/// local file I/O).
+pub(crate) fn read_config<T: Send + 'static>(
+    sock: &Path,
+    scan: impl FnOnce(&str, Option<&Path>, &Env) -> T + Send + 'static,
+) -> Result<T> {
     let sock = sock.to_path_buf();
     match crate::ax::with_deadline(CONFIG_DEADLINE, move || {
-        Some(read_user_escape_bindings(&sock))
+        Some(read_config_blocking(&sock, scan))
     }) {
         Some(r) => r,
         None => bail!(
@@ -752,7 +763,10 @@ fn user_escape_bindings(sock: &Path) -> Result<Vec<Finding>> {
     }
 }
 
-fn read_user_escape_bindings(sock: &Path) -> Result<Vec<Finding>> {
+fn read_config_blocking<T>(
+    sock: &Path,
+    scan: impl FnOnce(&str, Option<&Path>, &Env) -> T,
+) -> Result<T> {
     let mut s = connect(sock).context("connect SWAYSOCK")?;
     let pid = peer_pid(&s);
     send(&mut s, GET_CONFIG, b"")?;
@@ -763,7 +777,7 @@ fn read_user_escape_bindings(sock: &Path) -> Result<Vec<Finding>> {
         .ok_or_else(|| anyhow!("GET_CONFIG reply has no config"))?;
     let env = pid.and_then(Env::of_pid).unwrap_or_else(Env::current);
     let main = swayconf::main_config_path(pid, text, &env);
-    Ok(swayconf::scan(text, main.as_deref(), &env))
+    Ok(scan(text, main.as_deref(), &env))
 }
 
 /// `doctor`: the socket answers and no user Escape binding is in the way.
@@ -794,8 +808,9 @@ pub fn probe(sock: &Path) -> std::result::Result<Probe, String> {
     }
     Ok(Probe {
         skipped,
-        // sway has no non-consuming bindsym.
-        consumes: Some(true),
+        // Unknown when the config cannot be read (not reached: the check
+        // above read it already).
+        consumes: read_config(sock, swayconf::grouping_off).ok(),
     })
 }
 

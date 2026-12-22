@@ -84,6 +84,10 @@ pub struct Globals {
     pub fractional_scale: Option<BoundGlobal>,
     /// `wp_viewporter`: the overlay's fractional-scale buffers need it too.
     pub viewporter: Option<BoundGlobal>,
+    /// `ext_data_control_manager_v1`: the `quick-write` clipboard.
+    pub ext_data_control: Option<BoundGlobal>,
+    /// `zwlr_data_control_manager_v1`: the same on older compositors.
+    pub wlr_data_control: Option<BoundGlobal>,
 }
 
 /// How long [`Conn::settle_new_device`] leaves clients to bind a seat
@@ -252,6 +256,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
                 "wp_alpha_modifier_v1" => state.globals.alpha_modifier = Some(bound),
                 "wp_fractional_scale_manager_v1" => state.globals.fractional_scale = Some(bound),
                 "wp_viewporter" => state.globals.viewporter = Some(bound),
+                "ext_data_control_manager_v1" => state.globals.ext_data_control = Some(bound),
+                "zwlr_data_control_manager_v1" => state.globals.wlr_data_control = Some(bound),
                 _ => {}
             }
         }

@@ -7,7 +7,8 @@
 //! and `include` (sway variables, `~`, `$ENV`, `*`/`?` globs, relative to the
 //! including file). It keeps every `bindsym` / `bindcode` that lands in the
 //! `default` mode with a bare `Escape` (or keycode 9) and no modifier, and
-//! drops the ones a later `unbindsym` / `unbindcode` removes.
+//! drops the ones a later `unbindsym` / `unbindcode` removes. `quick-write`
+//! asks the same question about its own keys through [`scan_for`].
 //!
 //! Not visible here: bindings a user added at runtime with `swaymsg bindsym`
 //! and includes sway could read but this process cannot. Those are the
@@ -24,6 +25,8 @@ pub struct Finding {
     pub file: String,
     pub line: usize,
     pub text: String,
+    /// The key combination as written.
+    pub combo: String,
     /// `bindcode` (true) or `bindsym`.
     pub code: bool,
     /// `--input-device=` value, `*` when absent.
@@ -138,13 +141,34 @@ pub fn main_config_path(pid: Option<u32>, text: &str, env: &Env) -> Option<PathB
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Scan the config sway reported. `main_path` is where `text` came from
-/// (for relative includes and messages).
+/// The user's bare Escape bindings in the config sway reported. `main_path`
+/// is where `text` came from (for relative includes and messages).
 pub fn scan(text: &str, main_path: Option<&Path>, env: &Env) -> Vec<Finding> {
+    scan_for(text, main_path, env, &is_bare_escape)
+}
+
+/// Decides whether a binding matters: (`bindcode`?, the key combination as
+/// written, e.g. `Mod4+Shift+q`).
+pub type Wanted<'a> = &'a dyn Fn(bool, &str) -> bool;
+
+/// Every binding in the `default` mode that `wanted` accepts.
+pub fn scan_for(
+    text: &str,
+    main_path: Option<&Path>,
+    env: &Env,
+    wanted: Wanted<'_>,
+) -> Vec<Finding> {
+    let st = read(text, main_path, env, wanted);
+    st.binds.into_iter().map(|(_, f)| f).collect()
+}
+
+fn read<'a>(text: &str, main_path: Option<&Path>, env: &'a Env, wanted: Wanted<'a>) -> State<'a> {
     let mut st = State {
         env,
+        wanted,
         vars: Vec::new(),
         binds: Vec::new(),
+        grouping: HashMap::new(),
         visited: HashSet::new(),
     };
     let label = main_path
@@ -156,7 +180,15 @@ pub fn scan(text: &str, main_path: Option<&Path>, env: &Env) -> Vec<Finding> {
         st.visited.insert(c);
     }
     st.file(text, &label, main_path.and_then(Path::parent), 0);
-    st.binds.into_iter().map(|(_, f)| f).collect()
+    st
+}
+
+/// Does the config switch keyboard grouping off (`seat <name> keyboard_grouping
+/// none`)? The last setting wins, per seat; any seat counts. With grouping
+/// (sway's default) a device-scoped bind does not keep the key from apps.
+pub fn grouping_off(text: &str, main_path: Option<&Path>, env: &Env) -> bool {
+    let st = read(text, main_path, env, &|_, _| false);
+    st.grouping.values().any(|mode| mode == "none")
 }
 
 /// What two bindings must share for one to replace or remove the other
@@ -182,9 +214,12 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 
 struct State<'a> {
     env: &'a Env,
+    wanted: Wanted<'a>,
     /// `$name` -> value, in definition order (later wins).
     vars: Vec<(String, String)>,
     binds: Vec<(Sig, Finding)>,
+    /// `keyboard_grouping` by seat name.
+    grouping: HashMap<String, String>,
     visited: HashSet<PathBuf>,
 }
 
@@ -330,6 +365,18 @@ fn is_escape_hex(key: &str) -> bool {
         && u32::from_str_radix(&key[2..], 16) == Ok(0xff1b)
 }
 
+fn is_bare_escape(code: bool, combo: &str) -> bool {
+    // A modifier or a chord is not a bare key.
+    if combo.contains('+') {
+        return false;
+    }
+    if code {
+        combo == "9"
+    } else {
+        combo.eq_ignore_ascii_case("escape") || is_escape_hex(combo)
+    }
+}
+
 /// Shell-style match of one path component (`*`, `?`; no `[...]`).
 fn glob_match(pat: &[u8], name: &[u8]) -> bool {
     match (pat.first(), name.first()) {
@@ -473,6 +520,14 @@ impl State<'_> {
                     }
                 }
             }
+            "seat" => {
+                if let [_, seat, what, mode, ..] = args.as_slice()
+                    && what.eq_ignore_ascii_case("keyboard_grouping")
+                {
+                    self.grouping
+                        .insert(seat.clone(), mode.to_ascii_lowercase());
+                }
+            }
             "mode" => {
                 let mut i = 1;
                 if args.get(i).is_some_and(|a| a == "--pango_markup") {
@@ -516,22 +571,12 @@ impl State<'_> {
                 break a;
             }
         };
-        let parts: Vec<&str> = combo.split('+').collect();
-        if parts.len() != 1 {
-            return; // a modifier or a chord: not a bare key
-        }
-        let key = parts[0];
-        let escape = if code {
-            key == "9"
-        } else {
-            key.eq_ignore_ascii_case("escape") || is_escape_hex(key)
-        };
-        if !escape {
+        if !(self.wanted)(code, combo) {
             return;
         }
         let sig = Sig {
             code,
-            key: key.to_ascii_lowercase(),
+            key: combo.to_ascii_lowercase(),
             device,
             flags,
         };
@@ -543,6 +588,7 @@ impl State<'_> {
                 file: label.to_owned(),
                 line,
                 text: text.to_owned(),
+                combo: combo.clone(),
                 code: sig.code,
                 device: sig.device.clone(),
                 flags: sig.flags.iter().cloned().collect(),
@@ -624,6 +670,19 @@ mod tests {
             found("mode default\n{\nbindsym Escape exec x\n}\n").len(),
             1
         );
+    }
+
+    #[test]
+    fn keyboard_grouping() {
+        let off = |t: &str| grouping_off(t, None, &env());
+        assert!(off("seat * keyboard_grouping none\n"));
+        assert!(off("seat seat0 {\n  keyboard_grouping none\n}\n"));
+        assert!(!off("seat * keyboard_grouping smart\n"));
+        assert!(!off("# seat * keyboard_grouping none\n"));
+        assert!(!off("seat * hide_cursor 0\nbindsym a exec x\n"));
+        assert!(!off(
+            "seat * keyboard_grouping none\nseat * keyboard_grouping smart\n"
+        ));
     }
 
     #[test]

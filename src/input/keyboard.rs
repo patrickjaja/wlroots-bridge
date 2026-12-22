@@ -196,6 +196,20 @@ unsafe extern "C" {
 
 /// Send an executor-style key sequence such as `ctrl+shift+tab`, `repeat` times.
 pub fn key_sequence(conn: &Conn, keys: &str, repeat: Option<u32>) -> Result<KeyboardActionResult> {
+    let sent = key_sequence_if(conn, keys, repeat, None, || true)?;
+    sent.context("key-sequence was not sent")
+}
+
+/// [`key_sequence`], but `check` is asked when the keyboard is ready and the
+/// next thing is the first key. `None`: it said no and nothing was sent. `at`:
+/// XKB code to send the base key from (see [`crate::input::layout`]).
+pub fn key_sequence_if(
+    conn: &Conn,
+    keys: &str,
+    repeat: Option<u32>,
+    at: Option<u32>,
+    check: impl FnOnce() -> bool,
+) -> Result<Option<KeyboardActionResult>> {
     let spec = keymap::parse_spec(keys)?;
     let repeat = repeat.unwrap_or(1).max(1);
 
@@ -204,7 +218,11 @@ pub fn key_sequence(conn: &Conn, keys: &str, repeat: Option<u32>) -> Result<Keyb
     let mut queue = conn.conn.new_event_queue::<KeyboardState>();
     let qh = queue.handle();
     let shift = spec.modifiers.iter().any(|m| keymap::is_shift(m));
-    let kb = Keyboard::create(conn, &qh, &[base_keysym], shift)?;
+    let mut map = keymap::generate_keymap_with(&[base_keysym], shift);
+    if let Some(code) = at {
+        map.move_single_key(code);
+    }
+    let kb = Keyboard::with_keymap(conn, &qh, map)?;
 
     // Resolve modifier evdev codes against the generated keymap.
     let mut modifier_codes = Vec::with_capacity(spec.modifiers.len());
@@ -212,6 +230,11 @@ pub fn key_sequence(conn: &Conn, keys: &str, repeat: Option<u32>) -> Result<Keyb
         modifier_codes.push(keymap::modifier_evdev_code(&kb.keymap, name)?);
     }
     let base = kb.keymap.placements[0];
+    if !check() {
+        kb.destroy();
+        queue.roundtrip(&mut KeyboardState).ok();
+        return Ok(None);
+    }
 
     for i in 0..repeat {
         if i > 0 {
@@ -245,12 +268,12 @@ pub fn key_sequence(conn: &Conn, keys: &str, repeat: Option<u32>) -> Result<Keyb
         .map(ToOwned::to_owned)
         .collect();
 
-    Ok(KeyboardActionResult {
+    Ok(Some(KeyboardActionResult {
         action: "key".to_owned(),
         keys: echoed,
         repeat: Some(repeat),
         duration_ms: None,
-    })
+    }))
 }
 
 /// Type `text` as individual key events, `delay_ms` apart.

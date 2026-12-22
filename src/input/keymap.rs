@@ -524,6 +524,26 @@ pub mod layout {
     }
 }
 
+impl GeneratedKeymap {
+    /// Put the only requested key on XKB code `to` instead. Not where a
+    /// modifier is.
+    pub fn move_single_key(&mut self, to: u32) {
+        let [key] = &mut self.placements[..] else {
+            return;
+        };
+        let from = key.evdev_code + 8;
+        let free = |c: u32| !layout::US_MODIFIERS.contains(&c) && (9..=layout::MAX).contains(&c);
+        if from == to || !free(from) || !free(to) {
+            return;
+        }
+        self.text = self
+            .text
+            .replace(&format!("<K{from}> = {from};"), &format!("<K{to}> = {to};"))
+            .replace(&format!("<K{from}>"), &format!("<K{to}>"));
+        key.evdev_code = to - 8;
+    }
+}
+
 /// Whether a modifier token is Shift.
 pub fn is_shift(token: &str) -> bool {
     modifier_keysym_name(token) == Some("Shift_L")
@@ -966,6 +986,18 @@ mod tests {
         // modifier_map entries present.
         assert!(km.text.contains("modifier_map Control"));
         assert!(km.text.contains("modifier_map Shift"));
+    }
+
+    #[test]
+    fn a_single_key_can_move() {
+        let v = keysym_for_char('v').unwrap();
+        let mut km = generate_keymap(&[v]);
+        km.move_single_key(60);
+        assert_eq!(km.placements[0].evdev_code, 52);
+        assert!(km.text.contains("<K60> = 60;") && !km.text.contains("K55"));
+        assert!(km.text.contains("key <K60> { [ v, v ] };"), "{}", km.text);
+        km.move_single_key(37);
+        assert_eq!(km.placements[0].evdev_code, 52, "never on Ctrl");
     }
 
     #[test]

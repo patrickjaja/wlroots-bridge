@@ -226,10 +226,44 @@ pub(crate) fn hypr_socket() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Connect with [`IPC_TIMEOUT`]: a compositor that hangs stops accepting, and a
+/// plain connect then waits for ever once its queue is full.
 pub(crate) fn connect(path: &Path) -> std::io::Result<UnixStream> {
-    let s = UnixStream::connect(path)?;
-    s.set_read_timeout(Some(IPC_TIMEOUT))?;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is plain data.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: a fresh socket that `UnixStream` then owns.
+    let s = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        UnixStream::from_raw_fd(fd)
+    };
+    // The send timeout also limits connect on Unix sockets.
     s.set_write_timeout(Some(IPC_TIMEOUT))?;
+    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` is a NUL-terminated Unix address of `len` bytes.
+    let r = unsafe {
+        libc::connect(
+            std::os::fd::AsRawFd::as_raw_fd(&s),
+            (&raw const addr).cast(),
+            len,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    s.set_read_timeout(Some(IPC_TIMEOUT))?;
     Ok(s)
 }
 
@@ -665,6 +699,29 @@ mod tests {
         assert!(got.is_none());
         assert!(start.elapsed() < Duration::from_millis(1000));
         let _ = t.join();
+    }
+
+    #[test]
+    fn connect_does_not_wait_for_ever() {
+        let dir = std::env::temp_dir().join(format!("wlr-conn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let _ = std::fs::remove_file(&sock);
+        assert!(connect(&sock).is_err(), "nobody listens");
+        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // Nobody accepts: fill the queue until a connect has to wait.
+        let start = std::time::Instant::now();
+        let mut held = Vec::new();
+        let err = loop {
+            match connect(&sock) {
+                Ok(s) => held.push(s),
+                Err(e) => break e,
+            }
+            assert!(held.len() < 100_000);
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        assert!(start.elapsed() < IPC_TIMEOUT * 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

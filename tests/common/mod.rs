@@ -58,8 +58,13 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn spawn(env: &[(&str, &str)]) -> Self {
+        Self::spawn_args(&["abort-watch"], env)
+    }
+
+    /// Any long-running subcommand that speaks JSON lines.
+    pub fn spawn_args(args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(BIN);
-        cmd.arg("abort-watch")
+        cmd.args(args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdin(Stdio::piped())
@@ -68,7 +73,7 @@ impl Watcher {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn abort-watch");
+        let mut child = cmd.spawn().expect("spawn the bridge");
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();

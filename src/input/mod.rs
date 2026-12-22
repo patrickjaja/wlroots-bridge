@@ -7,5 +7,6 @@
 
 pub mod keyboard;
 pub mod keymap;
+pub mod layout;
 pub mod pointer;
 mod signals;

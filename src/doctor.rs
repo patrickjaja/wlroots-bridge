@@ -49,6 +49,7 @@ pub fn doctor() -> DoctorReport {
         screenshot_mask_mode: None,
         screenshot_mask_protocol: None,
         abort_watch: serde_json::Value::Null,
+        quick_write: serde_json::Value::Null,
         capabilities: DoctorCapabilities::default(),
     };
     // The mask probe (the full IPC read a masked capture needs) runs beside the
@@ -61,6 +62,10 @@ pub fn doctor() -> DoctorReport {
     // The abort-watch probe (short IPC requests, bounded at 1.5 s) runs
     // beside the other two.
     let abort_probe = std::thread::spawn(crate::abort::doctor);
+    let clipboard = connected
+        .as_ref()
+        .is_ok_and(|c| crate::quick_write::clipboard_available(&c.globals));
+    let quick_write_probe = std::thread::spawn(move || crate::quick_write::doctor(clipboard));
     report.atspi = crate::ax::doctor_atspi();
     let wait = DOCTOR_BUDGET
         .saturating_sub(started.elapsed())
@@ -69,6 +74,9 @@ pub fn doctor() -> DoctorReport {
     report.abort_watch = abort_probe.join().unwrap_or_else(|_| {
         cu_abort_watch::AbortWatchDoctor::unavailable(None, "abort-watch probe panicked").to_value()
     });
+    report.quick_write = quick_write_probe.join().unwrap_or_else(
+        |_| serde_json::json!({"available": false, "reason": "quick-write probe panicked"}),
+    );
 
     match connected {
         Err(error) => report.backend_error = Some(error),

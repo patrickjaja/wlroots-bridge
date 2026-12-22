@@ -302,5 +302,5 @@ fn ax_features_prints_the_crates_list_without_a_session() {
         stdout_json(&out),
         serde_json::json!({ "ax_features": cu_atspi::features() })
     );
-    assert_eq!(cu_atspi::features().len(), 13);
+    assert_eq!(cu_atspi::features().len(), 14);
 }

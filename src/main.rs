@@ -10,6 +10,7 @@ mod mask;
 mod output;
 mod own_overlay;
 mod protocols;
+mod quick_write;
 mod screens;
 mod transform;
 mod wincap;
@@ -26,7 +27,7 @@ use crate::input::pointer::Button;
 use crate::output::print_json;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(quick_write::command_line());
     // abort-watch owns stdout/stdin/signals and its own exit codes.
     if matches!(cli.command, Command::AbortWatch) {
         return abort::run();
@@ -36,6 +37,10 @@ fn main() -> ExitCode {
     // virtual input, no screencopy.
     if matches!(cli.command, Command::Overlay) {
         return cu_overlay::run(std::io::stdin(), std::io::stdout());
+    }
+    // quick-write as well: JSON lines both ways, its own signal handling.
+    if let Command::QuickWrite(args) = &cli.command {
+        return quick_write::run(args);
     }
     // ax-features is a static list: no compositor, D-Bus or session.
     if matches!(cli.command, Command::AxFeatures) {
@@ -56,7 +61,9 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::AbortWatch | Command::Overlay => unreachable!("handled in main"),
+        Command::AbortWatch | Command::Overlay | Command::QuickWrite(_) => {
+            unreachable!("handled in main")
+        }
         // Session lifecycle is a no-op on wlroots-Wayland: the virtual-input and
         // screencopy protocols are stateless per-request (no portal session to
         // keep alive, unlike KWin). We report success so the JS session
@@ -110,6 +117,9 @@ fn run(cli: Cli) -> Result<()> {
                 Err(cu_atspi::RequestError::Io(msg)) => return Err(anyhow::anyhow!(msg)),
             };
             print_json(&cu_atspi::blocking::act(&req)?)?;
+        }
+        Command::AxFocused { ax } => {
+            print_json(&cu_atspi::blocking::focused(&ax.request()))?;
         }
         Command::AxFeatures => unreachable!("handled in main"),
         Command::Screens => {

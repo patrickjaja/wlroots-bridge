@@ -28,6 +28,14 @@ pub enum Command {
     /// parent), 1 when the display or stdout is lost, 2 without layer-shell or
     /// when `show` names an unknown output.
     Overlay,
+    /// Long-running desktop side of Quick write (optional contract addition):
+    /// JSON lines, requests on stdin, events and responses on stdout. sway and Hyprland.
+    ///
+    /// Hold keys, focused-field probe, clipboard, paste and the placement of
+    /// the Quick write card, protocol 1. A desktop that cannot be served
+    /// answers one `unavailable` line and exits 0. Ends on stdin EOF, `quit`,
+    /// SIGTERM or the end of `--own-pid`, and removes everything it added.
+    QuickWrite(crate::quick_write::QuickWriteArgs),
     /// Enumerate screens (wl_output + xdg-output).
     Screens,
     /// Enumerate windows (foreign-toplevel).
@@ -186,6 +194,11 @@ pub enum Command {
         #[command(flatten)]
         ax: cu_atspi::cli::AxActionFlags,
     },
+    /// The element with keyboard focus (role, selection, caret, takes text).
+    AxFocused {
+        #[command(flatten)]
+        ax: cu_atspi::cli::AxFocusedFlags,
+    },
     /// Print the accessibility features this build implements (JSON). Opens no
     /// compositor, D-Bus or session connection.
     AxFeatures,
@@ -320,6 +333,28 @@ mod tests {
             panic!()
         };
         assert!(ax.request(false, &b"1"[..]).unwrap_err().is_usage());
+    }
+
+    #[test]
+    fn quick_write_flags() {
+        let args = [
+            "quick-write",
+            "--own-pid",
+            "7",
+            "--hud-title",
+            "Claude Quick write",
+            "--app-id",
+            "com.anthropic.Claude-work",
+        ];
+        let Command::QuickWrite(a) = parse(&args).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.own_pid, 7);
+        assert_eq!(a.hud_title, "Claude Quick write");
+        assert_eq!(a.app_id, "com.anthropic.Claude-work");
+        assert!(parse(&args[..5]).is_ok(), "the app id has a default");
+        usage(&["quick-write"]);
+        assert!(parse(&["ax-focused", "--pid", "3"]).is_ok());
     }
 
     #[test]

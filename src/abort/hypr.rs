@@ -49,7 +49,6 @@ use cu_abort_watch::{AbortSink, Backend, BoxError, Mechanism, Ready, SharedBindi
 use serde_json::Value;
 
 use super::{Debounce, MARKER, Probe, Record, log};
-use crate::ax::IPC_TIMEOUT;
 
 /// How often the device list is re-read (Hyprland has no hot-plug event).
 pub const DEVICE_POLL: Duration = Duration::from_secs(2);
@@ -235,16 +234,18 @@ impl Variant {
 
 /// One request on a fresh connection; the reply as text (1.5 s timeouts).
 pub fn raw(path: &Path, req: &str) -> Result<String> {
-    let mut s = UnixStream::connect(path).context("connect Hyprland socket")?;
-    s.set_read_timeout(Some(IPC_TIMEOUT))?;
-    s.set_write_timeout(Some(IPC_TIMEOUT))?;
+    let mut s = crate::ax::connect(path).context("connect Hyprland socket")?;
     s.write_all(req.as_bytes())?;
+    // Hyprland reads 1023 bytes at a time, stops at a short read, and waits
+    // with the whole desktop when there is none: a request of exactly n * 1023
+    // bytes needs an end.
+    s.shutdown(std::net::Shutdown::Write)?;
     let mut body = Vec::new();
     s.take(64 << 20).read_to_end(&mut body)?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn json(path: &Path, req: &str) -> Result<Value> {
+pub(crate) fn json(path: &Path, req: &str) -> Result<Value> {
     let t = raw(path, &format!("j/{req}"))?;
     serde_json::from_str(&t).with_context(|| format!("Hyprland `{req}` reply is not JSON"))
 }
@@ -916,6 +917,39 @@ impl Backend for HyprBackend {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Every request of `abort-watch` and `quick-write` goes through `raw`.
+    #[test]
+    fn a_request_of_any_length_has_an_end() {
+        let path = std::env::temp_dir().join(format!("wlroots-bridge-raw-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            [1022, 1023, 1024, 2046].map(|want| {
+                let (mut c, _) = l.accept().unwrap();
+                c.set_read_timeout(Some(Duration::from_millis(1000)))
+                    .unwrap();
+                // As Hyprland does: blocking, until a short read.
+                let (mut buf, mut got) = ([0u8; 1023], 0);
+                loop {
+                    let Ok(n) = c.read(&mut buf) else {
+                        return false; // the desktop stands still
+                    };
+                    got += n;
+                    if n < buf.len() {
+                        break;
+                    }
+                }
+                c.write_all(b"ok").unwrap();
+                got == want
+            })
+        });
+        for n in [1022, 1023, 1024, 2046] {
+            let _ = raw(&path, &"x".repeat(n));
+        }
+        assert_eq!(server.join().unwrap(), [true; 4]);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn command_strings() {

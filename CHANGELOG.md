@@ -6,6 +6,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`quick-write`** (sway; Hyprland 0.56 from 0.56.2 with `hyprland.conf` or a
+  Lua configuration, 0.57 from 0.57.2): the desktop side of Claude Desktop's
+  Quick write on Wayland - hold keys, focused-field probe, clipboard over
+  data-control, paste and placement of the card, as JSON lines. `doctor` reports
+  it as `quickWrite`.
+- **`ax-focused`** (`cu-atspi` `focused.v1`): the element with keyboard focus.
+
+### Fixed
+
+- **Hyprland: a request of exactly 1023 bytes, or a multiple, no longer stops the
+  desktop for 1.5 s** (`abort-watch` and everything else that talks to
+  Hyprland). Hyprland waited for the rest of the request.
+- `doctor.abortWatch.consumes` was `true` on every sway. With sway's default
+  keyboard grouping apps do get the Escape; it is `true` only with
+  `keyboard_grouping none`.
+
 ### Changed
 
 - **The overlay's edge indicator is Claude Desktop 19.9903.0's** (`cu-overlay`

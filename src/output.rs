@@ -242,6 +242,9 @@ pub struct DoctorReport {
     /// Additive (optional contract addition): whether `abort-watch` would arm here.
     #[serde(rename = "abortWatch")]
     pub abort_watch: serde_json::Value,
+    /// Additive (optional contract addition): what `quick-write` can do here.
+    #[serde(rename = "quickWrite")]
+    pub quick_write: serde_json::Value,
     /// Additive: optional subcommands this compositor can serve.
     pub capabilities: DoctorCapabilities,
 }

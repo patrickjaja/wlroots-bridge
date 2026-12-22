@@ -680,7 +680,7 @@ fn doctor_reports_sway_abort_watch() {
     assert_eq!(
         v["abortWatch"],
         json!({"mechanism":"sway","available":true,"reason":null,
-               "stale":false,"skippedKeyboards":[],"consumes":true})
+               "stale":false,"skippedKeyboards":[],"consumes":false})
     );
 }
 

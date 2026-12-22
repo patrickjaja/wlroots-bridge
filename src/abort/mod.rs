@@ -262,9 +262,9 @@ pub fn run() -> ExitCode {
 pub struct Probe {
     /// Physical keyboards `abort-watch` could not bind right now.
     pub skipped: Vec<String>,
-    /// Whether arming would take Escape away from applications: sway `true`
-    /// (no non-consuming bindsym), Hyprland `false` (non-consuming bind),
-    /// `None` when the version cannot be told from the compositor.
+    /// Whether arming would take Escape away from applications: sway only
+    /// with `keyboard_grouping none` in its config, Hyprland `false`
+    /// (non-consuming bind), `None` when it cannot be told.
     pub consumes: Option<bool>,
 }
 
@@ -293,11 +293,7 @@ pub fn doctor() -> serde_json::Value {
             Session::Other(_) => unreachable!(),
         })
     };
-    // What arming does to Escape, as far as the mechanism alone tells.
-    let mut consumes = match mechanism {
-        Mechanism::Sway => Some(true),
-        _ => None,
-    };
+    let mut consumes = None;
     let (base, skipped) = match crate::ax::with_deadline(DOCTOR_BUDGET, probe) {
         Some(Ok(p)) => {
             consumes = p.consumes;

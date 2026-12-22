@@ -683,6 +683,8 @@ The bridge implements the Computer Use bridge CLI contract v1
   `hyprland_toplevel_export` and `hyprland_toplevel_mapping`.
 - Additive `doctor` key `capabilities: {overlay, overlay_alpha_modifier,
   overlay_fractional_scale}` (see "overlay").
+- Additive `doctor` key `quickWrite` (optional contract addition, see
+  "quick-write"). It reads the version and the configuration and changes nothing.
 - Every coordinate flag accepts negative values (layouts can start left of or
   above the origin).
 - `tests/contract.rs` runs these checks against the binary without a compositor.
@@ -703,10 +705,12 @@ success (sway `success: true` per command, Hyprland `ok`, a bind that then
 shows up in `j/binds`, a known `j/status` shape) undoes what was done and
 exits 2. Unverified means not armed.
 
-Escape and applications: sway has no non-consuming `bindsym`, so while armed
-a physical Escape is consumed by sway and the focused app does not get it.
+Escape and applications: with sway's default keyboard grouping a device-scoped
+bind runs and the focused app still gets the key (the group passes it on). With
+`seat * keyboard_grouping none` sway consumes it (both measured on 1.12).
 Hyprland binds are non-consuming: Escape aborts AND reaches the app.
-`doctor.abortWatch.consumes` reports this (`true` sway, `false` Hyprland
+`doctor.abortWatch.consumes` reports this (sway: read from the configuration,
+grouping changed at run time is not seen; `false` Hyprland
 0.55+, `null` when the version cannot be told).
 
 ### sway (`src/abort/sway.rs`)
@@ -903,6 +907,133 @@ key repeat without `--no-repeat` and duplicate binds left by a crash.
 11. Still untested on a VM: an app that inhibits shortcuts (`dont_inhibit`),
     keyboard hot-plug, Hyprland 0.54 (global fallback, `unknown request`
     status), 0.55 and 0.57 specifics, the hyprlang physical-key path.
+
+## quick-write (optional contract addition)
+
+`src/quick_write/`: `proto.rs` (wire types), `hold.rs` (key names, delays, stray:
+a pure state machine), `backend.rs` (the compositor trait), `sway.rs`, `hypr.rs`,
+`hypr_conf.rs` (`hyprland.conf`), `clipboard.rs` (data-control), `probe.rs` (identity and verdict), `records.rs`
+(who has what in the compositor), `guard.rs`, `lease.rs`, `mod.rs` (threads, HUD
+placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
+
+- **Hold.** 400 ms for `dictate`, 250 ms for `talk` / `card`, counted from the
+  last key of the combination; a shorter press is no event. A first key without
+  a role of its own waits 1 s for the second. A hold always ends: with the
+  release, a stray, a reload, a session lock, or after 125 s.
+- **Stray and release.** Hyprland reports the real release after a stray. sway
+  forgets it, so there the hold's `down:false` follows the stray at once, and no
+  hold starts when the other keys could not be watched within 150 ms (an `error`
+  event says so).
+- **Binds.** How they are made and what can go wrong is in the module texts of
+  `sway.rs` and `hypr.rs`. The two rules that matter: on sway a release bind is
+  never removed or replaced, not even after the end (sway may point at it), on
+  Hyprland our binds never share mask and key with a bind of the user.
+- **Which keyboard.** sway's `binding` event does not name the device, so a
+  second keyboard's Right Ctrl cannot be told from the first one's: letting go
+  of either ends the hold. Hyprland runs our binds the same way, without a
+  device.
+- **Records.** `$XDG_RUNTIME_DIR/claude-quick-write/<compositor>/<instance>/<pid>.json`
+  names what a process may have in the compositor, before it is added and until
+  its removal was confirmed. A request without an answer counts as possibly
+  carried out: it stays recorded and is retried.
+- **Exit.** The process removes at once what takes keys and leaves (normally
+  within 20 ms). Its guard (this program again, `--guard-of`) waits for the end
+  of a pipe and finishes from the record; the process starts a new one when it
+  is gone. If the guard is killed too, a running
+  `quick-write` (every 5 s) or the next start gives the keys back.
+- **What stays on sway.** The release binds of the hold keys, until sway
+  reloads its configuration. sway takes a pointer to a release bind at every
+  press of its key, with or without a press bind of ours, and freeing the bind
+  before the release crashes sway. They are bound to one keyboard each and run
+  before the key goes to applications and input methods, which get press and
+  release as always. The file `releases` beside the records lists them for all
+  profiles; a mark (a press bind for a keyboard that does not exist) tells
+  whether the configuration was reloaded since. If the mark is there and the list
+  is not (deleted, damaged), nothing is bound: adding a release bind again would
+  replace the old one. `caps` then says `keys: "none"` with the setup step
+  `sway-reload`, and a reload puts everything right. A reload
+  while a hold key is down crashes sway 1.12 by a fault of its own (any
+  `bindsym --release` of the user does the same); a note tells the user. Reloading
+  by shortcut is safe, because its last key clears the pointer. Taken keys (Escape, Return, Tab,
+  page keys) have no release bind: it would not be tied to a keyboard, and while
+  it is there an input method never sees the release of the key. `swallowed`
+  therefore reports `down:true` and `down:false` together, at the press.
+- **Taken keys during a hold.** The hold key is a modifier itself, so a taken
+  Escape would reach the app as Ctrl+Escape. While hold keys are down, and only
+  then, the taken keys are also bound with their modifiers (Hyprland: with any).
+  Left Ctrl+Escape or Shift+Tab stay the app's. Return with Right Ctrl is
+  `ctrl-return` before the hold has begun (if that was asked for) and `return`
+  during it.
+- **Self-check on Hyprland.** After binding, `hyprctl binds` must list exactly
+  one press and one release bind per hold key with our mask and flags. If not,
+  everything is removed, `set-keys` refuses the roles, and a `caps` line says
+  `keys: "none"` with the reason as the first note. That speaks of the last
+  attempt only: `set-keys` without keys clears it, and `set-keys` with keys,
+  `recheck` and a reload try again. After three failures in a row `set-keys`
+  without keys no longer clears it, so an app that offers its keys again at every
+  `caps` line does not run in circles.
+- **`caps` event.** Sent when the caps change without a request that answers with
+  them: a failed or repaired self-check, a setup step that a reload has done.
+- **A hanging app.** Taken keys go back after 30 s without a `swallow` request.
+- **Passive until `activate`.** Before it the process reads versions,
+  configuration and the clipboard protocols, no more: no bind, rule, lease,
+  record or guard. The backend is created by `activate` and ends with
+  `deactivate`; each round has its own guard, and a guard only finishes the
+  record that names it. `field` is a guess before `activate` (is the
+  accessibility bus installed?): asking the bus could give back a lease a killed
+  process left. `doctor` looks the same way.
+- **Start.** stdin and `--own-pid` are watched from the beginning, and a start
+  that takes longer than 4 s ends as `unavailable`. State is never collected
+  before it is reported: focus and lock are read when they are written out.
+- **Probe.** `own_process`: the window's pid is `--own-pid` and it is not the
+  HUD. `ready` needs a positively read focused element and the same focused
+  window before and after the read; `takesText` is separate. A selection that
+  could not be read, or not all of it (100 000 characters), is `unreadable`: a
+  missing `selection` means that nothing is selected. `secure` = password
+  field, `terminal` = accessible role terminal. Terminals that are not on the
+  accessibility bus (foot, alacritty, kitty) are `unreadable`; the app
+  classifies them by `exe` / `bundleId`. While the HUD has focus the answer is
+  its owner's identity with `unreadable`.
+- `bundleId` is `<process name>:<app id>` (XWayland on sway: `WM_CLASS` instance
+  and class). Process name = `/proc/<pid>/comm`, or the executable's name when
+  comm is cut at 15 bytes; `exe` = name of `/proc/<pid>/exe`, else comm (KeePassXC
+  forbids reading `exe`). `listedId` = full path, absent when unreadable.
+- **Window ids.** sway: container id. Hyprland: `stableId`, a counter that is
+  never reused (the window address is).
+- Pixels on the wire are physical: logical times the scale of the window's own
+  output, given as `scale`.
+- **Paste.** The keyboard is created first; then the last look (still that
+  window, not locked, read from stdin less than 2.5 s ago, `PASTE_AGE`), then the
+  keys. `pasted: false` means that no key was sent and none will be. Apps go
+  by our own keymap; Hyprland looks its binds up by position in the user's
+  first layout. Which key is pressed (`src/input/layout.rs`, the same rule in every
+  bridge): the key that is V on the active layout. If that layout has no Latin
+  letters, the key that is V on the other configured ones, if they agree, or the
+  standard V key if none has one. A Latin layout without V: none. On Hyprland
+  "active" is always the first configured layout: it looks positions up there,
+  whichever is on (measured on 0.57.2: with Dvorak and US, US on, the V of US
+  ran a Ctrl+K bind). The active layout is not known (several keyboards on different ones): only if all
+  configured layouts lead to the same key. With an input method (fcitx5) the seat
+  keeps our own tiny keymap after a paste until the next key press: then the
+  layouts read last count, until the configuration is reloaded. A keymap that was
+  never readable: no key. `pasted: false` says why in `reason`.
+- **Launchers (Hyprland).** While a layer surface has the keyboard, Hyprland
+  still names the last window as active, in its IPC and to the
+  foreign-toplevel protocol, and `j/layers` does not say who has the keyboard.
+  Known launchers are recognised by namespace; a note covers the others.
+- **Clipboard.** The process serves the selection from memory while it owns it.
+  A read takes the best plain text, other text formats, KDE's marks (secret, cut
+  files) and one image within 1.2 s and says `incomplete` when anything else was
+  there or something could not be read. Other names of the same text and other
+  encodings of the saved picture (`image/bmp`, `text/ico`) are not "anything
+  else". The selection
+  ends with the process, as with any Wayland client.
+- **Session lock.** Hyprland tells (`j/locked`), and nothing counts as focused
+  while it is locked. sway does not: there a running swaylock, gtklock or waylock
+  counts, also under its nixpkgs name (`.swaylock-wrapped`; looked for during a hold, and for `probe` and `paste`). A hold cannot
+  start while locked.
+- **`--ax-lease`.** cu-atspi's `IsEnabled` lease with this process as holder; the
+  guard gives it back after a kill.
 
 ## Error contract
 

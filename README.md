@@ -118,7 +118,7 @@ scripts/test-headless-sway.sh
 
 One-shot subcommands. Each prints a single JSON object/array on stdout; on
 failure it prints a message to stderr and exits 1 (clap parse errors exit 2).
-The two long-running exceptions, `abort-watch` and `overlay`, speak JSON lines
+The long-running exceptions, `abort-watch`, `overlay` and `quick-write`, speak JSON lines
 instead (one object per line, see their sections).
 
 | Subcommand | Purpose |
@@ -141,6 +141,8 @@ instead (one object per line, see their sections).
 | `ax-find` / `ax-action` / `ax-enable` / `ax-restore` / `ax-features` | Optional accessibility (AT-SPI) commands from the contract; `ax-features` prints the implemented feature list (JSON) and needs no session |
 | `abort-watch` | Long-running Escape watcher (optional contract addition, sway and Hyprland): JSON lines on stdout, `suspend` / `resume` on stdin |
 | `overlay` | Long-running Computer Use edge indicator + drawn cursor on a click-through layer surface (optional contract addition, any compositor with wlr-layer-shell): JSON lines both ways |
+| `ax-focused [--pid P] [--title T]` | The element with keyboard focus (AT-SPI): role, selection, caret, whether it takes text; always exit 0 |
+| `quick-write` | Long-running desktop side of Quick write (hold keys, focused field, clipboard, paste, card placement; optional contract addition, sway and Hyprland): JSON lines both ways |
 
 ```sh
 wlroots-bridge doctor
@@ -221,14 +223,13 @@ Tests: `tests/overlay_sway.rs` (real headless sway; skipped without `sway` /
 ## Escape abort (`abort-watch`, optional contract addition)
 
 `abort-watch` tells Claude Desktop when the user presses Escape on a physical
-keyboard, so a running Computer Use turn stops. It is the one long-running
-subcommand; the wire protocol (`ready` / `abort` / `ack` / `error` lines,
+keyboard, so a running Computer Use turn stops. The wire protocol (`ready` / `abort` / `ack` / `error` lines,
 `suspend` / `resume`, exit codes, parent-death cleanup) comes from the shared
 [cu-abort-watch](https://github.com/patrickjaja/cu-abort-watch) crate.
 
 | Compositor | Mechanism | Escape still reaches the app? | `syntheticSafe` |
 |---|---|---|---|
-| sway (and sway-IPC forks) | `bindsym --input-device=<keyboard> --no-repeat --inhibited Escape nop claude-cu-abort` per physical keyboard, `binding` event | **No**: sway has no non-consuming `bindsym`, so while armed Escape is taken from applications | true |
+| sway (and sway-IPC forks) | `bindsym --input-device=<keyboard> --no-repeat --inhibited Escape nop claude-cu-abort` per physical keyboard, `binding` event | Yes with keyboard grouping (sway's default); **no** with `seat * keyboard_grouping none` | true |
 | Hyprland, Lua config (0.55+) | `hl.bind("EsCaPe", hl.dsp.event(..), {non_consuming, dont_inhibit, device = {..}})` over `eval`, `custom>>claude-cu-abort` on socket2 | Yes (non-consuming) | true |
 | Hyprland, hyprlang 0.55/0.56 | `keyword bindnpkd` (non-consuming, per-device) | Yes | true |
 | Hyprland, hyprlang up to 0.54 | `keyword bindnpd` (non-consuming, global; `suspend` unbinds it) | Yes | false |
@@ -255,13 +256,70 @@ exits 0).
 `doctor` reports `abortWatch: {mechanism, available, reason, stale,
 skippedKeyboards, consumes}`: `stale` = a crashed watcher left binds,
 `skippedKeyboards` = physical keyboards that cannot be bound right now,
-`consumes` = whether arming takes Escape from applications (`true` on sway,
-`false` on Hyprland 0.55+, `null` when unknown).
+`consumes` = whether arming takes Escape from applications (sway: `true` only
+with `keyboard_grouping none` in the configuration; `false` on Hyprland 0.55+;
+`null` when unknown).
 Details and limits: [DESIGN.md](DESIGN.md#abort-watch-contract-v2).
 
 Tests: `tests/abort_mock.rs` (mock sway and Hyprland sockets, no compositor)
 and `tests/abort_sway.rs` (real nested headless sway; skipped without `sway`,
 fails instead with `WLROOTS_BRIDGE_REQUIRE_SWAY=1`, as in CI).
+
+## Quick write (`quick-write`, optional contract addition)
+
+`quick-write --own-pid <pid> --hud-title <title> [--app-id <app id>] [--ax-lease]`
+is what Claude Desktop's Quick write ("Dictate anywhere") needs from the desktop
+on Wayland. One process per app run; protocol 1, JSON lines,
+`src/quick_write/proto.rs`. Unknown options are ignored with a line on stderr.
+
+| | sway (1.8+, measured on 1.12) | Hyprland (0.56 from 0.56.2: `hyprland.conf` or Lua; 0.57 from 0.57.2: Lua) |
+|---|---|---|
+| Hold Right Ctrl / Right Shift / Right Alt (and pairs) | yes; the app still gets the key | yes; the app still gets the key |
+| Another key ends the hold (`stray`) | keys; mouse buttons are not seen | keys and mouse buttons |
+| End of the hold after a stray | at once | at the real release |
+| Take Escape / Return / Tab / page keys for the card | yes | yes |
+| Clipboard without focus (data-control) | yes | yes |
+| Card without focus, bottom centre, focus on request | yes; not above a fullscreen app | yes, also above a fullscreen app |
+| Session lock (`locked`) | for swaylock, gtklock and waylock; ends a running hold | yes; ends a running hold |
+
+Anything else (niri, river, other Hyprland versions) gets one `unavailable` line with the reason and exit 0.
+
+- After `ready` the process has only looked. `{"op":"activate"}` takes the
+  accessibility lease and the clipboard and allows the other requests;
+  `{"op":"deactivate"}` gives everything back. Before that only `probe` and
+  `recheck` work. An app that only wants to know what is possible changes nothing.
+- Keys the user bound in the compositor's configuration are refused
+  (`set-keys` -> `refused`), never taken over.
+- Limits that apply on this machine are in `ready.caps.notes`, steps only the
+  user can do in `ready.caps.setup` (sway with `keyboard_grouping none`; sway when the
+  list of our release binds got lost: `sway-reload`);
+  `{"op":"recheck"}` looks again. `{"op":"setup-run","step":"<id>"}` is refused
+  for every step here: all are changes in the user's own configuration.
+- Taken keys go back to the apps when the app has not asked for them for 30 s
+  (it repeats `swallow` every 10 s).
+- `hud show` with `clicks: true` lets the card take clicks. Only Hyprland needs
+  it: there clicks pass through the card otherwise. sway ignores it.
+- Everything added to the compositor is removed on stdin EOF, `quit`, SIGTERM /
+  SIGINT / SIGHUP, the end of `--own-pid` and a panic. A small guard process does
+  the same after a SIGKILL. Exceptions, gone after a reload: neither compositor
+  can remove window rules at run time (ours match only the card), and sway keeps
+  the release binds of the hold keys (they take nothing from anyone; removing one
+  while its key is down crashes sway).
+- A closed stdout or stderr ends the process like stdin EOF.
+- A `caps` line follows when the caps change on their own, for example when
+  Hyprland did not take the keys (`keys: "none"`, the reason in `notes`).
+- `paste` is not done later than 2.5 s after the request was read; the answer is
+  then `{"pasted":false,"reason":"it took too long"}`. Every `pasted:false` has a
+  short `reason`, also when the V key of the keyboard layout is not known.
+- `doctor` reports `quickWrite: {available, desktop, reason, keys, stray,
+  swallow, clipboard, hud, hudOverFullscreen, stale, notes, setup}`.
+- `WLROOTS_BRIDGE_TEST_QW_UNSCOPED=1` (tests, Hyprland) binds virtual keyboards
+  too, so `hold-key --key Control_R` can drive a hold. Any other value is off;
+  `doctor` shows `testUnscoped: true` when it is on.
+
+Tests: `tests/quick_write_mock.rs` and `tests/quick_write_hypr_mock.rs` (mock
+compositor sockets). Details:
+[DESIGN.md](DESIGN.md#quick-write-optional-contract-addition).
 
 ## Bundling into claude-desktop-extra
 
