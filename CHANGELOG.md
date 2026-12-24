@@ -58,6 +58,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `quick-write` counts hyprlock as a screen locker on sway too.
 - `quick-write` on sway took a screen locker that had ended, but that its parent
   never waited for, for a locked screen.
+- **Screenshots and zoom failed where the compositor offers a 24-bit screencopy
+  format**, as wlroots does with the GLES2 renderer on NVIDIA's driver
+  (`unsupported screencopy pixel format Bgr888`): the 24-bit `BGR888` and
+  `RGB888` shm formats are read, for outputs and for single windows.
 - `doctor.abortWatch.consumes` was `true` on every sway. With sway's default
   keyboard grouping apps do get the Escape; it is `true` only with
   `keyboard_grouping none`.

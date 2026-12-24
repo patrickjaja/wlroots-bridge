@@ -51,7 +51,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 
 use crate::ax::IpcKind;
-use crate::capture::{BufferFormat, RgbImage, ShmBuffer, wait_until};
+use crate::capture::{BufferFormat, RgbImage, ShmBuffer, bytes_per_pixel, wait_until};
 use crate::conn::{Conn, Globals};
 use crate::ipc::{self, Client, Snapshot};
 use crate::mask::{self, CaptureMode, DrawnChild, MaskReport, Plan, PlanContext};
@@ -757,7 +757,8 @@ impl<'c> Session<'c> {
                     fmt_list(&self.st.f.shm_formats)
                 );
             };
-            let stride = check_buffer(w, h, w.saturating_mul(4), limit)?;
+            let bpp = bytes_per_pixel(format) as u32;
+            let stride = check_buffer(w, h, packed_stride(format, w), bpp, limit)?;
             let fmt = BufferFormat {
                 format,
                 width: w,
@@ -824,7 +825,8 @@ impl<'c> Session<'c> {
                     fmt_list(&[raw])
                 );
             };
-            let stride = check_buffer(w, h, stride, limit)?;
+            let bpp = bytes_per_pixel(format) as u32;
+            let stride = check_buffer(w, h, stride, bpp, limit)?;
             let fmt = BufferFormat {
                 format,
                 width: w,
@@ -889,19 +891,26 @@ fn handles_stable(initial: usize, by_address: bool, handles: &[(bool, bool)]) ->
     handles.len() == initial && (!by_address || handles.iter().all(|(closed, a)| *closed || *a))
 }
 
+/// The stride we choose where the protocol names none (ext-image-copy): a
+/// packed row. wlroots up to 0.20 refuses a stride that is not a multiple of the
+/// pixel size, so a 24-bit row must be `3 * w`, not `4 * w`.
+fn packed_stride(format: wl_shm::Format, w: u32) -> u32 {
+    w.saturating_mul(bytes_per_pixel(format) as u32)
+}
+
 /// Slack a compositor may add to a row (alignment padding), in bytes.
 const STRIDE_PAD: u32 = 1024;
 
 /// Validate a window buffer before it is allocated: both sides positive and
-/// at most `limit`, a stride of at least `4 * w` and at most `4 * w` plus
+/// at most `limit`, a stride of at least `bpp * w` and at most `bpp * w` plus
 /// [`STRIDE_PAD`], and `stride * h` within a wl_shm pool (`i32`). Returns the
 /// stride.
-fn check_buffer(w: u32, h: u32, stride: u32, limit: u32) -> Result<u32> {
+fn check_buffer(w: u32, h: u32, stride: u32, bpp: u32, limit: u32) -> Result<u32> {
     anyhow::ensure!(
         w > 0 && h > 0 && w <= limit && h <= limit,
         "window buffer size {w}x{h} is out of range (limit {limit} per side)"
     );
-    let min = u64::from(w) * 4;
+    let min = u64::from(w) * u64::from(bpp);
     anyhow::ensure!(
         u64::from(stride) >= min && u64::from(stride) <= min + u64::from(STRIDE_PAD),
         "window buffer stride {stride} does not fit width {w}"
@@ -929,13 +938,16 @@ fn fmt_list(f: &[u32]) -> String {
         .join(", ")
 }
 
-/// The first 8-bit RGB format we read, by preference (opaque first).
+/// The first 8-bit RGB format we read, by preference (32-bit before 24-bit,
+/// opaque first).
 fn pick_format(offered: &[u32]) -> Option<wl_shm::Format> {
     [
         wl_shm::Format::Xrgb8888,
         wl_shm::Format::Argb8888,
         wl_shm::Format::Xbgr8888,
         wl_shm::Format::Abgr8888,
+        wl_shm::Format::Bgr888,
+        wl_shm::Format::Rgb888,
     ]
     .into_iter()
     .find(|f| offered.contains(&u32::from(*f)))
@@ -957,22 +969,29 @@ fn decode_rgba(data: &[u8], fmt: BufferFormat, y_invert: bool) -> Result<WinImag
         wl_shm::Format::Xrgb8888 => (2, 1, 0, false),
         wl_shm::Format::Abgr8888 => (0, 1, 2, true),
         wl_shm::Format::Xbgr8888 => (0, 1, 2, false),
+        wl_shm::Format::Bgr888 => (0, 1, 2, false),
+        wl_shm::Format::Rgb888 => (2, 1, 0, false),
         other => bail!("unsupported window buffer format {other:?}"),
     };
     let (w, h, st) = (fmt.width as usize, fmt.height as usize, fmt.stride as usize);
+    let bpp = bytes_per_pixel(fmt.format);
     let need = st.checked_mul(h).context("window buffer size overflows")?;
     anyhow::ensure!(
-        data.len() >= need && st >= w * 4,
+        data.len() >= need,
         "window buffer is {} bytes, expected {need}",
         data.len()
+    );
+    anyhow::ensure!(
+        st >= w * bpp,
+        "window buffer stride {st} is too short for width {w}"
     );
     let mut px = vec![0u8; w * h * 4];
     for y in 0..h {
         let sy = if y_invert { h - 1 - y } else { y };
-        let src = &data[sy * st..sy * st + w * 4];
+        let src = &data[sy * st..sy * st + w * bpp];
         let dst = &mut px[y * w * 4..(y + 1) * w * 4];
-        let (src, dst) = (src.as_chunks::<4>().0, dst.as_chunks_mut::<4>().0);
-        for (s, d) in src.iter().zip(dst.iter_mut()) {
+        let dst = dst.as_chunks_mut::<4>().0;
+        for (s, d) in src.chunks_exact(bpp).zip(dst.iter_mut()) {
             d[0] = s[ro];
             d[1] = s[go];
             d[2] = s[bo];
@@ -2008,23 +2027,33 @@ mod tests {
 
     #[test]
     fn buffer_limits() {
-        assert_eq!(check_buffer(100, 50, 400, 7680).unwrap(), 400);
+        assert_eq!(check_buffer(100, 50, 400, 4, 7680).unwrap(), 400);
         assert_eq!(
-            check_buffer(100, 50, 512, 7680).unwrap(),
+            check_buffer(100, 50, 512, 4, 7680).unwrap(),
             512,
             "row padding"
         );
-        assert!(check_buffer(0, 50, 0, 7680).is_err());
-        assert!(check_buffer(100, 0, 400, 7680).is_err());
-        assert!(check_buffer(7681, 10, 7681 * 4, 7680).is_err(), "oversize");
-        assert!(check_buffer(100, 50, 396, 7680).is_err(), "stride below 4w");
+        assert!(check_buffer(0, 50, 0, 4, 7680).is_err());
+        assert!(check_buffer(100, 0, 400, 4, 7680).is_err());
         assert!(
-            check_buffer(100, 50, 400 + STRIDE_PAD + 4, 7680).is_err(),
+            check_buffer(7681, 10, 7681 * 4, 4, 7680).is_err(),
+            "oversize"
+        );
+        assert!(
+            check_buffer(100, 50, 396, 4, 7680).is_err(),
+            "stride below 4w"
+        );
+        assert!(
+            check_buffer(100, 50, 400 + STRIDE_PAD + 4, 4, 7680).is_err(),
             "stride far above 4w"
         );
         // stride * h past i32::MAX.
-        assert!(check_buffer(30_000, 30_000, 120_000, MAX_SIDE).is_err());
-        assert!(check_buffer(u32::MAX, 1, u32::MAX, u32::MAX).is_err());
+        assert!(check_buffer(30_000, 30_000, 120_000, 4, MAX_SIDE).is_err());
+        assert!(check_buffer(u32::MAX, 1, u32::MAX, 4, u32::MAX).is_err());
+        // 24-bit rows: 3w is enough, less is not.
+        assert_eq!(check_buffer(5, 2, 15, 3, 7680).unwrap(), 15);
+        assert!(check_buffer(5, 2, 14, 3, 7680).is_err());
+        assert!(check_buffer(5, 2, 15 + STRIDE_PAD + 1, 3, 7680).is_err());
         assert_eq!(side_limit(3840, 2160), 15_360);
         assert_eq!(side_limit(10_000, 100), MAX_SIDE);
     }
@@ -2041,6 +2070,63 @@ mod tests {
         };
         let img = decode_rgba(&data, f, false).unwrap();
         assert_eq!(img.px, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn decode_24_bit_formats() {
+        // 2x2, stride 8 (2 bytes of padding per row), distinct channel values.
+        let data = [
+            1u8, 2, 3, 4, 5, 6, 0xEE, 0xEE, // row0
+            7, 8, 9, 10, 11, 12, 0xEE, 0xEE, // row1
+        ];
+        let f = |format, stride| BufferFormat {
+            format,
+            width: 2,
+            height: 2,
+            stride,
+        };
+        let bgr = decode_rgba(&data, f(wl_shm::Format::Bgr888, 8), false).unwrap();
+        assert_eq!(
+            bgr.px,
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+        let rgb = decode_rgba(&data, f(wl_shm::Format::Rgb888, 8), true).unwrap();
+        assert_eq!(
+            rgb.px,
+            [9, 8, 7, 255, 12, 11, 10, 255, 3, 2, 1, 255, 6, 5, 4, 255]
+        );
+        for format in [wl_shm::Format::Bgr888, wl_shm::Format::Rgb888] {
+            let short = decode_rgba(&data[..13], f(format, 8), false);
+            assert!(short.unwrap_err().to_string().contains("13 bytes"));
+            let narrow = decode_rgba(&data, f(format, 5), false);
+            assert!(narrow.unwrap_err().to_string().contains("stride 5"));
+        }
+    }
+
+    #[test]
+    fn packed_stride_follows_the_pixel_size() {
+        // Widths where 4w is not a multiple of 3.
+        for w in [100, 101] {
+            assert_eq!(packed_stride(wl_shm::Format::Bgr888, w), 3 * w);
+            assert_eq!(packed_stride(wl_shm::Format::Rgb888, w), 3 * w);
+            assert_eq!(packed_stride(wl_shm::Format::Xrgb8888, w), 4 * w);
+        }
+    }
+
+    #[test]
+    fn pick_format_takes_24_bit_only_as_a_fallback() {
+        let bgr = u32::from(wl_shm::Format::Bgr888);
+        let rgb = u32::from(wl_shm::Format::Rgb888);
+        assert_eq!(pick_format(&[bgr]), Some(wl_shm::Format::Bgr888));
+        assert_eq!(pick_format(&[rgb]), Some(wl_shm::Format::Rgb888));
+        for wide in [
+            wl_shm::Format::Xrgb8888,
+            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xbgr8888,
+            wl_shm::Format::Abgr8888,
+        ] {
+            assert_eq!(pick_format(&[bgr, rgb, u32::from(wide)]), Some(wide));
+        }
     }
 
     #[test]

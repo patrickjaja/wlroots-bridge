@@ -651,11 +651,22 @@ pub fn zoom(
     Ok(out)
 }
 
+/// Bytes per pixel of the shm formats both capture paths read: 3 for the
+/// 24-bit ones, else 4.
+pub(crate) fn bytes_per_pixel(format: wl_shm::Format) -> usize {
+    match format {
+        wl_shm::Format::Bgr888 | wl_shm::Format::Rgb888 => 3,
+        _ => 4,
+    }
+}
+
 /// Convert a screencopy shm buffer to packed RGB.
 ///
 /// Handles the formats wlroots compositors commonly hand out: XRGB8888 /
-/// ARGB8888 (BGRx / BGRA in memory, little-endian) and XBGR8888 / ABGR8888
-/// (RGBx / RGBA). Honours the frame's y-invert flag by reading rows bottom-up.
+/// ARGB8888 (BGRx / BGRA in memory, little-endian), XBGR8888 / ABGR8888
+/// (RGBx / RGBA) and the 24-bit BGR888 (R,G,B in memory; what NVIDIA's GLES2
+/// reads) / RGB888 (B,G,R). Honours the frame's y-invert flag by reading rows
+/// bottom-up.
 pub(crate) fn decode_shm(data: &[u8], fmt: BufferFormat, y_invert: bool) -> Result<RgbImage> {
     let w = fmt.width as usize;
     let h = fmt.height as usize;
@@ -672,22 +683,33 @@ pub(crate) fn decode_shm(data: &[u8], fmt: BufferFormat, y_invert: bool) -> Resu
         );
     }
 
-    // Byte offsets of R, G, B within each little-endian 4-byte pixel.
+    let bpp = bytes_per_pixel(fmt.format);
+    // Byte offsets of R, G, B within each little-endian pixel.
     let (ro, go, bo) = match fmt.format {
         // XRGB8888 / ARGB8888: 0xAARRGGBB packed little-endian -> [B, G, R, A].
         wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => (2usize, 1usize, 0usize),
         // XBGR8888 / ABGR8888: 0xAABBGGRR -> [R, G, B, A].
         wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => (0usize, 1usize, 2usize),
+        // BGR888: 0xBBGGRR -> [R, G, B]; RGB888: 0xRRGGBB -> [B, G, R].
+        wl_shm::Format::Bgr888 => (0usize, 1usize, 2usize),
+        wl_shm::Format::Rgb888 => (2usize, 1usize, 0usize),
         other => bail!("unsupported screencopy pixel format {other:?}"),
     };
+    // A shorter row would make the reads below run into the next one.
+    if w.checked_mul(bpp).is_none_or(|row| stride < row) {
+        bail!(
+            "screencopy stride {stride} is too short for width {}",
+            fmt.width
+        );
+    }
 
     let mut pixels = vec![0u8; w * h * 3];
     for dst_row in 0..h {
         let src_row = if y_invert { h - 1 - dst_row } else { dst_row };
-        let src = &data[src_row * stride..src_row * stride + w * 4];
+        let src = &data[src_row * stride..src_row * stride + w * bpp];
         let dst = &mut pixels[dst_row * w * 3..(dst_row + 1) * w * 3];
         for col in 0..w {
-            let s = col * 4;
+            let s = col * bpp;
             let d = col * 3;
             dst[d] = src[s + ro];
             dst[d + 1] = src[s + go];
@@ -918,6 +940,51 @@ mod tests {
         let img = decode_shm(&data, fmt, false).unwrap();
         assert_eq!(&img.pixels[0..3], &[0x30, 0x20, 0x10]);
         assert_eq!(&img.pixels[3..6], &[0x60, 0x50, 0x40]);
+    }
+
+    /// 2x2 in a 24-bit format, stride 8 (2 bytes of padding per row). Every
+    /// channel value is distinct, so a channel swap shows.
+    const PACKED_24: [u8; 16] = [
+        1, 2, 3, 4, 5, 6, 0xEE, 0xEE, // row0
+        7, 8, 9, 10, 11, 12, 0xEE, 0xEE, // row1
+    ];
+
+    fn fmt_24(format: wl_shm::Format, stride: u32) -> BufferFormat {
+        BufferFormat {
+            format,
+            width: 2,
+            height: 2,
+            stride,
+        }
+    }
+
+    #[test]
+    fn bgr888_is_rgb_in_memory() {
+        let img = decode_shm(&PACKED_24, fmt_24(wl_shm::Format::Bgr888, 8), false).unwrap();
+        assert_eq!(img.pixels, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let inv = decode_shm(&PACKED_24, fmt_24(wl_shm::Format::Bgr888, 8), true).unwrap();
+        assert_eq!(inv.pixels, [7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn rgb888_is_bgr_in_memory() {
+        let img = decode_shm(&PACKED_24, fmt_24(wl_shm::Format::Rgb888, 8), false).unwrap();
+        assert_eq!(img.pixels, [3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]);
+    }
+
+    #[test]
+    fn rejects_short_buffer_and_short_stride() {
+        use wl_shm::Format::{Bgr888, Rgb888, Xrgb8888};
+        for format in [Bgr888, Rgb888] {
+            // One byte short of the last row's last pixel.
+            let err = decode_shm(&PACKED_24[..13], fmt_24(format, 8), false);
+            assert!(err.err().unwrap().to_string().contains("13 bytes"));
+            let err = decode_shm(&PACKED_24, fmt_24(format, 5), false);
+            assert!(err.err().unwrap().to_string().contains("stride 5"));
+        }
+        // A 32-bit stride below 4w would read past the last row.
+        let err = decode_shm(&PACKED_24, fmt_24(Xrgb8888, 7), false);
+        assert!(err.err().unwrap().to_string().contains("stride 7"));
     }
 
     #[test]

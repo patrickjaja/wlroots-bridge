@@ -494,8 +494,9 @@ Fail closed, no image: no IPC, an unknown id or a kept window without an
 unambiguous IPC match or capture handle, an address whose window is now
 another app, a kept handle that closed, a visible window without geometry,
 a capture the compositor fails or stops, a buffer format other than 8-bit RGB
-(`XRGB8888`, `ARGB8888`, `XBGR8888`, `ABGR8888`; 10-bit formats are refused
-with the offered list), a buffer outside the limits above, no frame within the
+(`XRGB8888`, `ARGB8888`, `XBGR8888`, `ABGR8888`, else `BGR888` or `RGB888`;
+10-bit formats are refused with the offered list), a buffer outside the limits
+above, no frame within the
 4 s budget shared by all windows of the call (Hyprland holds frames while a
 screencopy permission is pending under `ecosystem:enforce_permissions`), and
 a plan that differs before and after the captures (one retry). The comparison
