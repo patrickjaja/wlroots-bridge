@@ -22,7 +22,7 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
         let p = PathBuf::from(format!(
-            "/tmp/wb{}{}{}",
+            "/tmp/wb{}{}-{}",
             tag,
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)

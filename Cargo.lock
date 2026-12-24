@@ -1059,12 +1059,14 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tokio",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wayland-scanner",
  "xkeysym",
+ "zbus",
 ]
 
 [[package]]

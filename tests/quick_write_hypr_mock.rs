@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use common::{TempDir, Watcher, wait_for};
 use serde_json::{Value, json};
 
-const T: Duration = Duration::from_secs(6);
+/// Long: a busy machine must not fail a test.
+const T: Duration = Duration::from_secs(30);
 const MS: fn(u64) -> Duration = Duration::from_millis;
 const HOLDS: &str = r#"{"id":1,"op":"set-keys","talk":"right-control+right-shift","card":"off","dictate":"right-control"}"#;
 const PREPARE: &str = r#"{"id":2,"op":"hud","action":"prepare"}"#;
@@ -41,6 +42,8 @@ struct Bind {
     on: bool,
     name: String,
     event: String,
+    /// Of the user's.
+    submap: &'static str,
 }
 
 #[derive(Default)]
@@ -68,6 +71,8 @@ struct State {
     want: BTreeMap<String, Vec<bool>>,
     /// Requests that change something.
     changes: usize,
+    /// How many binds the user has.
+    users: usize,
 }
 
 const MODS: [&str; 8] = [
@@ -85,7 +90,17 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
     s[from..].split(b).next()
 }
 
+/// Description of the press bind of a key that is no modifier (Lua).
+const PRESS_NAME: &str = "claude-qw-key";
+
 impl Bind {
+    fn owner(&self) -> &str {
+        match self.event.split_once(' ') {
+            Some((name, _)) if self.name == PRESS_NAME => name,
+            _ => &self.name,
+        }
+    }
+
     /// Taken with any modifiers.
     fn is_held(&self) -> bool {
         self.event.contains(" sh ")
@@ -119,12 +134,35 @@ impl State {
             on,
             name: name.to_owned(),
             event: event.to_owned(),
+            submap: "",
         });
     }
 
+    /// `submap = resize` with `bind = , <key>, ...` in it.
+    fn users_submap(&mut self, key: &str) {
+        self.add(key, false, true, "user", "x");
+        self.binds.last_mut().unwrap().submap = "resize";
+        self.users += 1;
+    }
+
+    /// `remove()` for binds of one process. 0.56 erases every bind with the same
+    /// modifiers and key name, and a `code:` bind has no name.
     fn drop_of(&mut self, name: &str, by_code: Option<bool>) {
-        self.binds
-            .retain(|b| b.name != name || by_code.is_some_and(|c| c != b.key.contains(':')));
+        let old = self.version.starts_with("0.56");
+        let all = std::mem::take(&mut self.binds);
+        let (gone, stay): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|b| b.owner() == name && by_code.is_none_or(|c| c == b.key.contains(':')));
+        let (keys, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|b| b.name == PRESS_NAME);
+        let named = |b: &Bind| Some(b.key.clone()).filter(|k| !k.starts_with("code:"));
+        let same = |g: &Bind, b: &Bind| g.mask == b.mask && named(g) == named(b);
+        self.binds = stay;
+        if old {
+            self.binds.retain(|b| !gone.iter().any(|g| same(g, b)));
+            // Only switched off.
+            self.binds
+                .extend(keys.into_iter().map(|b| Bind { on: false, ..b }));
+        }
     }
 
     /// One `keyword ...` of an `hyprland.conf` session.
@@ -147,7 +185,8 @@ impl State {
             let (flags, rest) = rest.split_once(' ').unwrap();
             let mut f: Vec<&str> = rest.split(", ").collect();
             if flags.contains('k') {
-                assert_eq!(f.remove(2), self.keyboard);
+                let known = |k: &str| k == self.keyboard || k == self.extra_keyboard;
+                assert!(f.remove(2).split(' ').all(known), "{k}");
             }
             let [mods, key, name, "event", event] = f[..] else {
                 return "Invalid dispatcher".into();
@@ -168,14 +207,38 @@ impl State {
             self.drop_of(&name, None);
         } else if s.contains("P.hold = {}") {
             self.drop_of(&name, Some(true));
-            if let Some(codes) = between(s, "ipairs({", "})").filter(|_| s.contains("hl.bind(")) {
+            let codes = |n: usize| {
+                let list = s.split("ipairs({").nth(n)?.split("})").next()?;
+                Some(
+                    list.split(", ")
+                        .filter(|c| !c.is_empty())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            if let (Some(shared), Some(taken)) = (codes(1), codes(2)) {
                 assert!(s.contains(&format!("{:?}", self.keyboard)));
                 let tag = between(s, "hl.bind(\"", "\"").unwrap().to_owned();
-                for c in codes.split(", ") {
+                assert!(s.contains("{auto_consuming = true, "));
+                assert!(
+                    s.contains("elseif tostring(e.bind)"),
+                    "never removed on 0.56"
+                );
+                for c in shared.iter().chain(&taken) {
                     for (up, what) in [(false, "down"), (true, "up")] {
                         let event = format!("{name} {what} {c}");
-                        self.add(&format!("{tag}code:{c}"), up, true, &name, &event);
+                        if up || shared.contains(c) {
+                            self.add(&format!("{tag}code:{c}"), up, true, &name, &event);
+                            continue;
+                        }
+                        let key = format!("code:{c}");
+                        self.binds
+                            .retain(|b| b.name != PRESS_NAME || b.key != key || b.on);
+                        self.add(&key, false, true, PRESS_NAME, &event);
                     }
+                }
+                let other = tag.replacen("SHIFT + ", "", 1);
+                for c in &taken {
+                    self.add(&format!("{other}code:{c}"), false, false, &name, "stray");
                 }
                 let none = format!("{name} none");
                 self.add(&format!("{tag}code:8"), false, true, &name, &none);
@@ -267,23 +330,26 @@ impl State {
     fn show(&self, b: &Bind) -> String {
         let code = b.key.strip_prefix("code:").filter(|_| self.conf);
         let key = if code.is_some() { "" } else { &b.key };
+        let taken = b.mask == 0 && b.key.contains(':');
         let letters = match (
             b.release,
             b.event.starts_with("claude") && b.key.contains(':'),
         ) {
             (true, true) => "lrnd",
+            (false, true) if taken => "d",
             (false, true) => "nd",
             (true, false) => "rd",
             (false, false) => "d",
         };
         format!(
-            "bind{}\n\tmodmask: {}\n\tsubmap: \n\tkey: {key}\n\tkeycode: {}\n\tdescription: {}\n\n",
+            "bind{}\n\tmodmask: {}\n\tsubmap: {}\n\tkey: {key}\n\tkeycode: {}\n\tdescription: {}\n\n",
             if self.lazy {
                 letters.replace('n', "")
             } else {
                 letters.to_owned()
             },
             b.mask,
+            b.submap,
             code.unwrap_or("0"),
             b.name
         )
@@ -335,6 +401,9 @@ impl Mock {
         // The user's own binds: same keys, never ours to remove.
         st.add("Escape", false, true, "user", "x");
         st.add("SUPER + code:105", false, true, "user", "x");
+        // Told apart from ours only by its code, which 0.56 forgets.
+        st.add("code:172", false, true, "user", "x");
+        st.users = 3;
         let state = Arc::new(Mutex::new(st));
         let subs = Arc::new(Mutex::new(Vec::new()));
         let (l, l2) = (
@@ -403,6 +472,7 @@ impl Mock {
                 ("XDG_RUNTIME_DIR", &self.rt.path().display().to_string()),
                 ("HYPRLAND_INSTANCE_SIGNATURE", "sig_1_2"),
                 ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
+                ("WLROOTS_BRIDGE_TEST_QW_PATIENT", "1"),
             ],
         );
         let c = Child { w };
@@ -482,7 +552,7 @@ impl Mock {
         let name = format!("claude-qw-{}", c.w.child.id());
         let st = self.state.lock().unwrap();
         let hold =
-            |b: &&Bind| b.name == name && b.on && !b.event.ends_with("stray") && !b.is_held();
+            |b: &&Bind| b.owner() == name && b.on && !b.event.ends_with("stray") && !b.is_held();
         st.binds
             .iter()
             .filter(hold)
@@ -505,6 +575,15 @@ impl Mock {
         self.state.lock().unwrap().fault = f;
     }
 
+    fn records(&self) -> usize {
+        let base = self.rt.path().join("claude-quick-write/hyprland");
+        let dirs = std::fs::read_dir(base).into_iter().flatten().flatten();
+        let files = dirs.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten());
+        files
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .count()
+    }
+
     fn guard_of(&self, c: &Child) -> libc::pid_t {
         let pid = c.w.child.id();
         let f: PathBuf = std::fs::read_dir(self.rt.path().join("claude-quick-write/hyprland"))
@@ -521,18 +600,27 @@ impl Mock {
     fn all_clean(&self) {
         let left = || {
             let st = self.state.lock().unwrap();
-            st.binds.iter().filter(|b| b.name != "user").count()
+            let is_left = |b: &&Bind| b.name != "user" && (b.on || b.name != PRESS_NAME);
+            st.binds.iter().filter(is_left).count()
         };
         assert!(wait_for(T, || left() == 0), "{} binds left", left());
         assert!(wait_for(T, || self.rules() == (false, false)));
         let st = self.state.lock().unwrap();
-        assert_eq!(st.binds.len(), 2, "the user's binds");
+        let users = st.binds.iter().filter(|b| b.name == "user").count();
+        assert_eq!(users, st.users, "the user's binds");
         assert!(!st.froze, "the desktop stood still");
     }
 }
 
 struct Child {
     w: Watcher,
+}
+
+fn key_line(v: &Value) -> Option<String> {
+    if v["ev"] == "hold" {
+        return Some(format!("{} {}", v["key"].as_str().unwrap(), v["down"]));
+    }
+    (v["ev"] == "stray").then(|| "stray".into())
 }
 
 impl Child {
@@ -566,15 +654,29 @@ impl Child {
         self.ask(&format!(r#"{{"id":3,"op":"swallow","keys":[{keys}]}}"#))
     }
 
+    /// Exactly these come next, however long that takes, and nothing with them.
+    #[track_caller]
+    fn lines(&self, want: &[&str]) {
+        let end = Instant::now() + T;
+        let (mut got, mut others) = (Vec::new(), Vec::new());
+        while got.len() < want.len() && Instant::now() < end {
+            if let Some(v) = self.w.next(MS(100)) {
+                match key_line(&v) {
+                    Some(l) => got.push(l),
+                    None => others.push(v),
+                }
+            }
+        }
+        got.extend(self.hold_lines(MS(30)));
+        let said = self.w.stderr_text();
+        assert_eq!(got, want, "{others:?} stderr:\n{said}");
+    }
+
     fn hold_lines(&self, d: Duration) -> Vec<String> {
         let end = Instant::now() + d;
         let mut out = Vec::new();
         while let Some(v) = self.w.next(end.saturating_duration_since(Instant::now())) {
-            if v["ev"] == "hold" {
-                out.push(format!("{} {}", v["key"].as_str().unwrap(), v["down"]));
-            } else if v["ev"] == "stray" {
-                out.push("stray".into());
-            }
+            out.extend(key_line(&v));
         }
         out
     }
@@ -656,11 +758,11 @@ fn holds_strays_and_a_clean_exit() {
         assert_eq!(c.swallow(r#""escape","ctrl-return""#)["ok"], true);
         assert_eq!(m.of(&c), set(&["code:105", "code:62", "escape", "return"]));
         m.key(105, true);
-        assert_eq!(c.hold_lines(MS(700)), ["dictate true"]);
+        c.lines(&["dictate true"]);
         m.event(&format!("custom>>claude-qw-{} stray", c.w.child.id()));
-        assert_eq!(c.hold_lines(MS(200)), ["stray"]);
+        c.lines(&["stray"]);
         m.key(105, false);
-        assert_eq!(c.hold_lines(MS(200)), ["dictate false"]);
+        c.lines(&["dictate false"]);
         let watching = || {
             let st = m.state.lock().unwrap();
             let on = |b: &&Bind| b.on && b.event.ends_with(" stray");
@@ -682,9 +784,9 @@ fn hyprland_conf_watches_every_other_key_during_a_hold() {
     m.key(105, true);
     c.until(|v| v["ev"] == "hold");
     m.key(54, true);
-    assert_eq!(c.hold_lines(MS(200)), ["stray"]);
+    c.lines(&["stray"]);
     m.key(105, false);
-    assert_eq!(c.hold_lines(MS(200)), ["dictate false"]);
+    c.lines(&["dictate false"]);
     m.fault(Some(("stray", Fault::Drop)));
     m.key(105, true);
     let e = c.until(|v| v["ev"] == "error");
@@ -705,7 +807,7 @@ fn a_key_without_a_symbol_is_no_hold() {
         assert!(c.hold_lines(MS(700)).is_empty());
         m.key(105, false);
         m.key(105, true);
-        assert_eq!(c.hold_lines(MS(700)), ["dictate true"]);
+        c.lines(&["dictate true"]);
     });
 }
 
@@ -720,7 +822,7 @@ fn a_reload_brings_everything_back() {
         m.key(105, true);
         c.until(|v| v["ev"] == "hold");
         m.reload();
-        assert_eq!(c.hold_lines(MS(300)), ["dictate false"]);
+        c.lines(&["dictate false"]);
         assert!(wait_for(T, || m.of(&c) == before && m.rules() == (true, true)));
         // And when Hyprland does not answer at that moment.
         m.fault(Some(("a", Fault::Drop)));
@@ -730,7 +832,7 @@ fn a_reload_brings_everything_back() {
         m.fault(None);
         assert!(wait_for(T, || m.of(&c) == before && m.rules() == (true, true)));
         m.key(105, true);
-        assert_eq!(c.hold_lines(MS(700)), ["dictate true"], "still usable");
+        c.lines(&["dictate true"]);
         c.eof();
         m.all_clean();
     });
@@ -792,7 +894,7 @@ fn a_failed_watch_does_not_cost_the_next_one() {
     m.key(105, true);
     c.until(|v| v["ev"] == "hold");
     m.key(54, true);
-    assert_eq!(c.hold_lines(MS(200)), ["stray"]);
+    c.lines(&["stray"]);
     m.key(105, false);
     // One of several requests did not get through; `tick` clears the rest.
     m.fault(Some(("code:200,", Fault::DropReply)));
@@ -994,9 +1096,9 @@ fn a_symbol_less_key_in_a_hold_cancels_it() {
     for e in ["down 105", "down 62", "none", "stray"] {
         m.event(&format!("custom>>claude-qw-{me} {e}"));
     }
-    assert_eq!(c.hold_lines(MS(200)), ["stray"]);
+    c.lines(&["stray"]);
     m.key(105, false);
-    assert_eq!(c.hold_lines(MS(200)), ["dictate false"]);
+    c.lines(&["dictate false"]);
 }
 
 #[test]
@@ -1112,6 +1214,16 @@ fn two_profiles_with_the_same_card() {
 }
 
 #[test]
+fn hyprland_tells_a_lock_at_any_time() {
+    both(|m| {
+        let c = m.child();
+        m.state.lock().unwrap().locked = true;
+        // Nothing is held, taken or shown.
+        assert_eq!(c.until(|v| v["locked"] == true)["ev"], "locked");
+    });
+}
+
+#[test]
 fn a_lock_ends_a_hold() {
     both(|m| {
         let mut c = m.child();
@@ -1143,19 +1255,29 @@ fn unreadable_binds_refuse_every_key() {
 fn no_request_length_stops_the_desktop() {
     let m = Mock::start(false);
     let mut c = m.child();
-    let mut longest = |name: String| {
+    let mut longest = |name: String, talk: &str| {
         {
             let mut st = m.state.lock().unwrap();
             st.keyboard = name;
             st.lengths.clear();
         }
-        c.set_keys();
+        c.ok(&format!(
+            r#"{{"id":1,"op":"set-keys","talk":"{talk}","card":"off","dictate":"right-control"}}"#
+        ));
         *m.state.lock().unwrap().lengths.iter().max().unwrap()
     };
-    let one = longest("k".into());
-    let step = longest("kk".into()) - one;
-    let n = (1..1023).find(|n| (one + step * n) % 1023 == 0).unwrap();
-    assert_eq!(longest("k".repeat(n + 1)) % 1023, 0);
+    // The name is in the request several times, so its length alone does not
+    // reach every multiple.
+    let (n, talk) = ["off", "f8", "right-shift"]
+        .into_iter()
+        .find_map(|talk| {
+            let one = longest("k".into(), talk);
+            let step = longest("kk".into(), talk) - one;
+            let n = (1..1023).find(|n| (one + step * n) % 1023 == 0)?;
+            Some((n, talk))
+        })
+        .unwrap();
+    assert_eq!(longest("k".repeat(n + 1), talk) % 1023, 0);
     assert!(!m.state.lock().unwrap().froze);
 }
 
@@ -1185,4 +1307,246 @@ fn versions_and_formats() {
             }
         }
     }
+}
+
+#[test]
+fn a_function_key_as_hold_key() {
+    const F8: &str =
+        r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"left-control","card":"right-shift"}"#;
+    for conf in [false, true] {
+        let m = Mock::start(conf);
+        m.state.lock().unwrap().add("F9", false, true, "user", "x");
+        let mut c = m.child();
+        let r = c.ok(F8);
+        assert_eq!(r["bound"], json!(["dictate", "talk", "card"]), "{r}");
+        assert_eq!(r["detail"]["dictate"], json!({"cost": "taken"}));
+        assert_eq!(r["detail"]["talk"], json!({"cost": "shared"}));
+        let ours = |key: &str| -> Vec<(u32, bool)> {
+            let st = m.state.lock().unwrap();
+            let of = st
+                .binds
+                .iter()
+                .filter(|b| b.key == key && b.name != "user" && b.on);
+            of.map(|b| (b.mask, b.release)).collect()
+        };
+        assert_eq!(ours("code:74"), [(0, false), (255, true)], "conf {conf}");
+        m.key(74, true);
+        let down = c.until(|v| v["ev"] == "hold");
+        assert_eq!(
+            (&down["key"], &down["down"]),
+            (&json!("dictate"), &json!(true))
+        );
+        m.key(74, false);
+        assert_eq!(c.until(|v| v["ev"] == "hold")["down"], false);
+        // It is another key during a hold of another one, and free after it.
+        m.key(37, true);
+        c.until(|v| v["ev"] == "hold");
+        if conf {
+            assert_eq!(ours("code:74"), [(0, false), (255, true), (254, false)]);
+        }
+        m.key(37, false);
+        c.until(|v| v["ev"] == "hold");
+        assert!(wait_for(T, || ours("code:74").len() == 2));
+        // Pause.
+        c.ok(r#"{"id":5,"op":"pause-keys","on":true}"#);
+        assert!(ours("code:74").is_empty() && ours("code:37").is_empty());
+        c.ok(r#"{"id":5,"op":"pause-keys","on":false}"#);
+        assert_eq!(ours("code:74").len(), 2);
+        let r = c.ok(r#"{"id":1,"op":"set-keys","dictate":"f9","talk":"off","card":"off"}"#);
+        assert_eq!(
+            r["detail"]["dictate"],
+            json!({"code": "owned", "owner": "Hyprland: \"user\""})
+        );
+        c.ok(F8);
+        c.w.signal("KILL");
+        assert!(wait_for(T, || ours("code:74").is_empty()), "its guard");
+        let st = m.state.lock().unwrap();
+        assert_eq!(st.binds.iter().filter(|b| b.name == "user").count(), 4);
+    }
+}
+
+/// The press bind of F8 has no modifiers in any process, and Hyprland 0.56 removes
+/// binds by modifiers and key, or even without the key.
+#[test]
+fn one_function_key_in_two_profiles() {
+    const F8: &str =
+        r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"right-control","card":"off"}"#;
+    type Go = fn(&mut Child);
+    let ways: [(&str, Go); 5] = [
+        ("quit", |c| c.eof()),
+        ("kill", |c| c.kill()),
+        ("pause", |c| {
+            c.ok(r#"{"id":5,"op":"pause-keys","on":true}"#);
+        }),
+        ("other keys", |c| {
+            c.ok(r#"{"id":1,"op":"set-keys","dictate":"f9","talk":"off","card":"off"}"#);
+        }),
+        ("deactivate", |c| {
+            c.ok(DEACTIVATE);
+        }),
+    ];
+    for (conf, version) in [(true, "0.56.2"), (false, "0.56.2"), (false, "0.57.2")] {
+        for (name, go) in ways {
+            let m = Mock::version(conf, version);
+            let (mut a, mut b) = (m.child(), m.start_as("com.anthropic.Claude-b"));
+            b.ok(ACTIVATE);
+            for c in [&mut a, &mut b] {
+                assert_eq!(c.ok(F8)["bound"], json!(["dictate", "talk"]));
+            }
+            let has = |c: &Child| {
+                let name = format!("claude-qw-{}", c.w.child.id());
+                let st = m.state.lock().unwrap();
+                let of = st.binds.iter().filter(|b| b.owner() == name && b.on);
+                let mut all: Vec<_> = of
+                    .filter(|b| b.key == "code:74" && !b.event.ends_with("stray"))
+                    .map(|b| b.release)
+                    .collect();
+                all.sort_unstable();
+                all
+            };
+            let ok = [false, true];
+            assert_eq!((has(&a), has(&b)), (ok.into(), ok.into()), "both, {conf}");
+            go(&mut a);
+            assert!(wait_for(T, || has(&a).is_empty()), "{name}");
+            assert_eq!(has(&b), ok, "{name}, conf {conf}");
+            m.key(74, true);
+            assert_eq!(b.until(|v| v["ev"] == "hold")["down"], true);
+            m.key(74, false);
+            assert_eq!(b.until(|v| v["ev"] == "hold")["down"], false);
+            b.eof();
+            drop(a);
+            m.all_clean();
+        }
+    }
+}
+
+/// `unbind` does not look at the submap, and neither does `remove()` on 0.56.
+#[test]
+fn a_bind_of_the_user_in_a_submap() {
+    const F8: &str = r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"off","card":"off"}"#;
+    const OFF: &str = r#"{"id":1,"op":"set-keys","dictate":"off","talk":"off","card":"off"}"#;
+    for (conf, version) in [(true, "0.56.2"), (false, "0.56.2"), (false, "0.57.2")] {
+        let m = Mock::version(conf, version);
+        m.state.lock().unwrap().users_submap("code:74");
+        let mut c = m.child();
+        let r = c.ok(F8);
+        if conf {
+            assert_eq!(r["bound"], json!([]), "{r}");
+            let why = r["refused"]["dictate"].as_str().unwrap();
+            assert!(
+                why.starts_with("F8 is already used by your Hyprland"),
+                "{why}"
+            );
+            assert!(why.contains("in the submap \"resize\""), "{why}");
+            assert_eq!(r["detail"]["dictate"]["code"], "owned", "{r}");
+        } else {
+            assert_eq!(r["bound"], json!(["dictate"]), "{r}");
+        }
+        c.ok(OFF);
+        c.eof();
+        m.all_clean();
+    }
+    // One that comes later, with `hyprctl keyword`: ours stays, and goes with
+    // the next reload or once theirs is gone.
+    for go in [Child::eof, Child::kill] {
+        let m = Mock::start(true);
+        let mut c = m.child();
+        assert_eq!(c.ok(F8)["bound"], json!(["dictate"]));
+        m.state.lock().unwrap().users_submap("code:74");
+        assert_eq!(c.ok(F8)["bound"], json!([]));
+        go(&mut c);
+        let left = || {
+            let st = m.state.lock().unwrap();
+            let ours = st.binds.iter().filter(|b| b.name != "user").count();
+            let theirs = st.binds.iter().filter(|b| b.name == "user").count();
+            (ours, theirs == st.users)
+        };
+        assert!(wait_for(T, || left().0 <= 1), "{:?}", left());
+        assert!(wait_for(T, || m.records() == 0), "nobody goes on trying");
+        assert_eq!(left(), (1, true));
+    }
+}
+
+/// F8 is bound, and then the user binds it with `hyprctl keyword`: `unbind` would
+/// take both, so our press bind stays.
+struct Collision {
+    m: Mock,
+    c: Child,
+}
+
+impl Collision {
+    fn new(keys: &str) -> Self {
+        let m = Mock::start(true);
+        let mut c = m.child();
+        let r = c.ok(keys);
+        assert_eq!(r["refused"], json!({}), "{r}");
+        m.state.lock().unwrap().users_submap("code:74");
+        Self { m, c }
+    }
+
+    /// Our press binds for F8.
+    fn presses(&self) -> usize {
+        let st = self.m.state.lock().unwrap();
+        let ours = |b: &&Bind| b.name != "user" && b.key == "code:74" && !b.release;
+        st.binds.iter().filter(ours).filter(|b| b.mask == 0).count()
+    }
+}
+
+const F8_ONLY: &str = r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"off","card":"off"}"#;
+const F8_AND_CTRL: &str =
+    r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"right-control","card":"off"}"#;
+
+#[test]
+fn a_key_that_is_no_hold_key_any_more_does_not_count() {
+    let recheck = r#"{"id":4,"op":"recheck"}"#;
+    let ctrl = r#"{"id":1,"op":"set-keys","dictate":"off","talk":"right-control","card":"off"}"#;
+    for (keys, then) in [(F8_AND_CTRL, recheck), (F8_ONLY, ctrl)] {
+        let Collision { m, mut c } = Collision::new(keys);
+        c.ok(then);
+        // The bind that stayed: a press, and no release.
+        m.key(74, true);
+        m.key(74, false);
+        m.key(105, true);
+        c.lines(&["talk true"]);
+        m.key(105, false);
+        c.lines(&["talk false"]);
+        c.eof();
+    }
+}
+
+#[test]
+fn a_keyboard_that_comes_after_the_users_bind() {
+    let mut x = Collision::new(F8_AND_CTRL);
+    x.m.state.lock().unwrap().extra_keyboard = "kbd2";
+    let mut most = 0;
+    let end = Instant::now() + MS(8000);
+    let (mut told, mut lines) = (None, Vec::new());
+    while Instant::now() < end {
+        most = most.max(x.presses());
+        let Some(v) = x.c.w.next(MS(50)) else {
+            continue;
+        };
+        if v["ev"] == "caps" {
+            told = Some(v);
+        } else if v["ev"] == "error" {
+            lines.push(v["msg"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(most, 1, "one, however often it is tried");
+    assert_eq!(lines.len(), 1, "said once: {lines:?}");
+    assert!(lines[0].starts_with("the dictate key is off: F8 is already"));
+    let v = told.expect("the app hears of it");
+    assert_eq!(v["caps"]["keys"], "modifier", "{v}");
+    assert_eq!(v["keys"]["bound"], json!(["talk"]), "{v}");
+    assert_eq!(v["keys"]["detail"]["dictate"]["code"], "owned", "{v}");
+    x.m.key(105, true);
+    x.c.lines(&["talk true"]);
+    x.m.key(105, false);
+    x.c.lines(&["talk false"]);
+    // Without a word from the app, and more keyboards: still one.
+    x.m.state.lock().unwrap().extra_keyboard = "";
+    std::thread::sleep(MS(3500));
+    assert_eq!(x.presses(), 1);
+    x.c.eof();
+    assert_eq!(x.presses(), 1);
 }

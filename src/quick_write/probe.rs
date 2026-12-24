@@ -293,6 +293,25 @@ fn read_field(win: &Win, limit: Duration) -> Option<Box<FocusedElement>> {
     }
 }
 
+/// Limit for the last look at the field before a paste.
+const LAST_LOOK: Duration = Duration::from_millis(250);
+
+/// Is the focused field of `win` certainly a password field? Not when nobody
+/// answers in time.
+pub fn is_password(win: &Win) -> bool {
+    let Some(request) = field_request(win, LAST_LOOK) else {
+        return false;
+    };
+    // The application may not keep to the limit in the request.
+    crate::ax::with_deadline(LAST_LOOK, move || {
+        Some(matches!(
+            cu_atspi::blocking::focused(&request),
+            FocusOutcome::Focused(f) if f.password
+        ))
+    })
+    .unwrap_or(false)
+}
+
 /// One answer.
 struct Look {
     answer: Value,

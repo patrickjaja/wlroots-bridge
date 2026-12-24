@@ -88,6 +88,14 @@ pub struct Globals {
     pub ext_data_control: Option<BoundGlobal>,
     /// `zwlr_data_control_manager_v1`: the same on older compositors.
     pub wlr_data_control: Option<BoundGlobal>,
+    /// `ext_idle_notifier_v1`: how `quick-write` notices other keys on Umbriel
+    /// and Wayfire.
+    pub idle_notifier: Option<BoundGlobal>,
+    /// `ext_output_image_capture_source_manager_v1`: the same, on Umbriel.
+    pub output_capture_source: Option<BoundGlobal>,
+    /// `xx_hotkey_manager_v1`. Not used: on niri it tells that key bindings can
+    /// report a release (`quick-write`).
+    pub xx_hotkey: Option<BoundGlobal>,
 }
 
 /// How long [`Conn::settle_new_device`] leaves clients to bind a seat
@@ -258,6 +266,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
                 "wp_viewporter" => state.globals.viewporter = Some(bound),
                 "ext_data_control_manager_v1" => state.globals.ext_data_control = Some(bound),
                 "zwlr_data_control_manager_v1" => state.globals.wlr_data_control = Some(bound),
+                "ext_idle_notifier_v1" => state.globals.idle_notifier = Some(bound),
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.globals.output_capture_source = Some(bound)
+                }
+                "xx_hotkey_manager_v1" => state.globals.xx_hotkey = Some(bound),
                 _ => {}
             }
         }
@@ -272,6 +285,10 @@ pub fn detect_compositor() -> String {
         "hyprland".to_owned()
     } else if std::env::var_os("NIRI_SOCKET").is_some() {
         "niri".to_owned()
+    } else if std::env::var_os("UMBRIEL_SOCKET").is_some() {
+        "umbriel".to_owned()
+    } else if std::env::var_os("WAYFIRE_SOCKET").is_some() {
+        "wayfire".to_owned()
     } else {
         "unknown".to_owned()
     }

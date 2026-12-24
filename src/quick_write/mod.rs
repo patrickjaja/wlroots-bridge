@@ -14,17 +14,25 @@
 //! `--own-pid`, a panic, a closed stdout or stderr, or the compositor's exit, and on
 //! each of them removes everything it added to the compositor.
 
+mod activity;
 pub mod backend;
 mod clipboard;
 mod guard;
 pub mod hold;
 mod hypr;
 mod hypr_conf;
+mod key_names;
 mod lease;
+mod lockers;
+mod niri;
+mod niri_conf;
 mod probe;
 pub mod proto;
 mod records;
+mod strays;
 mod sway;
+mod umbriel;
+mod wayfire;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
@@ -42,12 +50,17 @@ use serde_json::{Value, json};
 use self::backend::{Backend, HudMatch, KeyReport, Raw, Refresh, Win, Windows};
 use self::clipboard::Clipboard;
 use self::hold::KeyEvent;
-use self::hold::{Do, HoldMachine, Roles, parse_combo};
-use self::proto::{Caps, Event, FocusTarget, HudAction, Request, Role, SwallowKey, WireRect};
+use self::hold::{Class, Do, HoldMachine, Roles, parse_combo};
+use self::proto::{
+    Caps, Code, Event, FocusTarget, HoldKeys, HudAction, Refused, Request, Role, Setup, SwallowKey,
+    WireRect,
+};
 use crate::abort::Session;
 use crate::conn::{Conn, Globals};
 use crate::input::layout::{self, Layouts};
 use crate::output::Rect;
+
+pub use self::niri::signal;
 
 /// Nobody reads stderr any more: the app is gone.
 static STDERR_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -137,6 +150,9 @@ const LOCK_POLL: Duration = Duration::from_secs(3);
 /// The app asks for the swallowed keys again every 10 s while a card is up. An
 /// app that stopped answering must not keep Enter and Escape.
 const SWALLOW_AGE: Duration = Duration::from_secs(30);
+/// How long the keys stay free for a recording (`pause-keys`) when nobody says
+/// that it is over: the recording limit of the settings page.
+const PAUSE_AGE: Duration = Duration::from_secs(60);
 /// How long the start may take. The app gives up after 5 s.
 const START_LIMIT: Duration = Duration::from_secs(4);
 /// How long `focus` waits for a card that was only just shown.
@@ -328,6 +344,31 @@ impl Keymaps {
 type Pasted = Result<(), &'static str>;
 const OTHER_WINDOW: &str = "another window is active";
 const TOO_LATE: &str = "it took too long";
+const PASSWORD: &str = "a password field has the keyboard";
+
+/// Why the keys of a paste must not go out now. The field comes first: asking
+/// the application takes the longest, and window and lock are looked at after it,
+/// right before the keys. A field that does not answer stops nothing.
+fn wrong_target(
+    windows: &dyn Windows,
+    hwnd: u64,
+    is_password: impl FnOnce(&Win) -> bool,
+) -> Option<&'static str> {
+    let target = || {
+        let now = windows.focused().ok().flatten();
+        now.filter(|w| w.id == hwnd)
+    };
+    let Some(win) = target() else {
+        return Some(OTHER_WINDOW);
+    };
+    if is_password(&win) {
+        return Some(PASSWORD);
+    }
+    if windows.locked() == Some(true) {
+        return Some("the screen is locked");
+    }
+    target().is_none().then_some(OTHER_WINDOW)
+}
 
 /// The running `activate`, 0 for none.
 type SharedRound = Arc<AtomicU32>;
@@ -439,6 +480,10 @@ impl Worker {
                     Ok(at) => at,
                     Err(why) => return Ok(Err(why)),
                 },
+                // sway has no keymap to tell after a virtual keyboard has gone,
+                // until a key gets as far as an application: one that is taken,
+                // like F8 as hold key, does not.
+                Err(_) if !windows.position_matters() => layout::STANDARD_V,
                 Err(e) => {
                     log(format!("which key is V: {e:#}"));
                     return Ok(Err("the keyboard layout could not be read"));
@@ -448,10 +493,8 @@ impl Worker {
             let still_right = || {
                 let no = if asked.elapsed() >= PASTE_AGE {
                     Some(TOO_LATE)
-                } else if windows.locked() == Some(true) {
-                    Some("the screen is locked")
-                } else if !matches!(windows.focused(), Ok(Some(w)) if w.id == hwnd) {
-                    Some(OTHER_WINDOW)
+                } else if let Some(no) = wrong_target(&*windows, hwnd, probe::is_password) {
+                    Some(no)
                 } else if now.load(Ordering::SeqCst) != round {
                     Some("not active any more")
                 } else {
@@ -567,6 +610,11 @@ struct App {
     machine: HoldMachine,
     /// Every role that was asked for, bound or not.
     asked: Roles,
+    /// The last answer about them, and the roles without a key in it.
+    keys: Value,
+    off: BTreeSet<Role>,
+    /// No key is bound until then ([`PAUSE_AGE`]).
+    paused: Option<Instant>,
     out: Out,
     worker: Sender<Job>,
     own_pid: u32,
@@ -631,16 +679,28 @@ impl App {
         self.out.event(&Event::Error { msg: msg.into() });
     }
 
-    /// Report the active window when it changed.
-    fn update_active(&mut self) {
-        let now = match self.windows.focused() {
+    /// The active window (0: none), and whether it is the HUD.
+    fn read_active(&self) -> (u64, bool) {
+        match self.windows.focused() {
             Ok(Some(w)) => (w.id, self.hud.is_hud(&w, self.own_pid)),
             Ok(None) => (0, false),
             Err(e) => {
                 log(format!("active window: {e:#}"));
                 (0, false)
             }
-        };
+        }
+    }
+
+    /// Report the active window when it changed.
+    fn update_active(&mut self) {
+        let mut now = self.read_active();
+        if now.1
+            && self
+                .backend
+                .hud_took_focus(self.target.load(Ordering::SeqCst))
+        {
+            now = self.read_active();
+        }
         if self.active != Some(now) {
             self.active = Some(now);
             if let (hwnd @ 1.., false) = now {
@@ -662,7 +722,7 @@ impl App {
     fn check_lock(&mut self) {
         self.lock_read = Instant::now();
         let tells = self.backend.tells_lock();
-        if !tells && !self.machine.is_active() && self.locked != Some(true) {
+        if !tells && !self.busy() && self.locked != Some(true) {
             return;
         }
         let now = self.backend.locked();
@@ -768,7 +828,7 @@ impl App {
                 for p in self.backend.refresh(what) {
                     self.problem(p);
                 }
-                self.report_caps();
+                self.report_news();
             }
             Raw::Lost(why) => return Some(Exit::Failed(why)),
         }
@@ -776,70 +836,193 @@ impl App {
     }
 
     fn set_keys(&mut self, talk: &str, card: &str, dictate: &str) -> Value {
+        let classes = self.backend.caps().hold_keys.classes;
+        let desktop = self.desktop.title();
         let mut roles = Roles::default();
-        let mut refused: BTreeMap<Role, String> = BTreeMap::new();
+        let mut refused: BTreeMap<Role, Refused> = BTreeMap::new();
         for (role, name) in [
             (Role::Dictate, dictate),
             (Role::Talk, talk),
             (Role::Card, card),
         ] {
-            match parse_combo(name) {
-                Ok(None) => {}
-                Ok(Some(c)) => match roles.role_of(&c) {
-                    Some(other) => {
-                        refused.insert(role, format!("the same key as {}", other.as_str()));
-                    }
-                    None => {
-                        roles.0.insert(role, c);
-                    }
-                },
+            let combo = match parse_combo(name) {
+                Ok(None) => continue,
+                Ok(Some(c)) => c,
                 Err(e) => {
-                    refused.insert(role, e);
+                    refused.insert(role, Refused::new(Code::Unsupported, e));
+                    continue;
                 }
+            };
+            if let Some(other) = roles.role_of(&combo) {
+                let why = format!("the same key as {}", other.as_str());
+                refused.insert(role, Refused::new(Code::SameKey, why));
+            } else if !classes.contains_key(Class::of(&combo).as_str()) {
+                let key = hold::label(&combo);
+                let why = match self.desktop {
+                    Desktop::Wayfire(_) => format!("{key} {}", wayfire::NEEDS_011),
+                    _ => format!("{key} cannot be used on {desktop}"),
+                };
+                refused.insert(role, Refused::new(Code::Unsupported, why));
+            } else {
+                roles.0.insert(role, combo);
             }
         }
         let mut report = self.backend.set_keys(&roles);
         report.refused.extend(refused);
         let out = self.use_keys(roles, report);
+        if self.paused.take().is_some() {
+            self.swallow_again();
+        }
         self.report_caps();
         out
     }
 
     /// Hold exactly what was bound, and say what was not.
     fn use_keys(&mut self, mut roles: Roles, report: KeyReport) -> Value {
+        // What was waiting to be told is older than this.
+        drop(self.backend.bound_again());
         self.asked = roles.clone();
         roles.0.retain(|r, _| report.bound.contains(r));
+        let classes = self.backend.caps().hold_keys.classes;
+        let mut detail = serde_json::Map::new();
+        for (role, combo) in &roles.0 {
+            if let Some(cost) = classes.get(Class::of(combo).as_str()) {
+                detail.insert(role.as_str().into(), json!({ "cost": cost }));
+            }
+        }
         let todo = self.machine.set_roles(roles);
         self.apply(todo);
         for n in &report.notes {
             self.problem(n.clone());
         }
         let bound: Vec<&str> = report.bound.iter().map(|r| r.as_str()).collect();
-        let refused: serde_json::Map<String, Value> = report
-            .refused
-            .into_iter()
-            .map(|(r, why)| (r.as_str().to_owned(), json!(why)))
-            .collect();
-        json!({"bound": bound, "refused": refused})
+        self.off = report.refused.keys().copied().collect();
+        let mut refused = serde_json::Map::new();
+        for (role, r) in report.refused {
+            if let Some(code) = r.code {
+                let mut d = json!({ "code": code.as_str() });
+                if let Some(owner) = r.owner {
+                    d["owner"] = owner.into();
+                }
+                detail.insert(role.as_str().into(), d);
+            }
+            refused.insert(role.as_str().into(), r.why.into());
+        }
+        self.keys = json!({"bound": bound, "refused": refused, "detail": detail});
+        self.keys.clone()
+    }
+
+    /// `pause-keys`: while a new key is recorded the app has to see every key,
+    /// and none may start a dictation.
+    fn pause_keys(&mut self, on: bool) -> Result<Value> {
+        if !on {
+            self.resume_keys();
+        } else if self.round.is_some() {
+            self.paused = Some(Instant::now() + PAUSE_AGE);
+            let todo = self.machine.set_roles(Roles::default());
+            self.apply(todo);
+            self.backend.set_keys(&Roles::default());
+            // What fails here is done again by the backend's `tick`.
+            self.backend.swallow(&[])?;
+        }
+        Ok(proto::empty())
+    }
+
+    /// The end of [`Self::pause_keys`]: everything as it was asked for.
+    fn resume_keys(&mut self) {
+        if self.paused.take().is_none() {
+            return;
+        }
+        let before = std::mem::take(&mut self.off);
+        let roles = self.asked.clone();
+        let mut report = self.backend.set_keys(&roles);
+        // Only what is new.
+        let mut news = report.clone();
+        news.refused.retain(|r, _| !before.contains(r));
+        for p in news.problems() {
+            self.problem(p);
+        }
+        self.off = before;
+        self.add_never_asked(&mut report);
+        self.use_keys(roles, report);
+        self.swallow_again();
+        self.report_caps();
+    }
+
+    /// The refused roles that never got as far as the backend.
+    fn add_never_asked(&self, report: &mut KeyReport) {
+        for role in &self.off {
+            if !self.asked.0.contains_key(role) {
+                let old = |k: &str| self.keys[k][role.as_str()].clone();
+                let why = old("refused").as_str().unwrap_or_default().to_owned();
+                let mut r = Refused::from(why);
+                r.code = [Code::Unsupported, Code::SameKey]
+                    .into_iter()
+                    .find(|c| old("detail")["code"] == c.as_str());
+                report.refused.insert(*role, r);
+            }
+        }
+    }
+
+    /// Take the keys of the card again.
+    fn swallow_again(&mut self) {
+        let keys: Vec<SwallowKey> = self.swallowing.iter().copied().collect();
+        if let Err(e) = self.backend.swallow(&keys) {
+            self.problem(format!("{e:#}"));
+        }
+    }
+
+    /// What changed without a request: the user took a hold key for something else
+    /// or gave it back.
+    fn report_news(&mut self) {
+        let report = self.backend.bound_again();
+        let Some(mut report) = report.filter(|_| self.paused.is_none()) else {
+            return self.report_caps();
+        };
+        // [`Backend::refresh`] and [`Backend::tick`] have told them.
+        report.notes.clear();
+        let before = self.keys.clone();
+        self.add_never_asked(&mut report);
+        self.use_keys(self.asked.clone(), report);
+        if self.keys == before {
+            return self.report_caps();
+        }
+        self.caps = self.caps_now();
+        self.out.event(&Event::Caps {
+            caps: self.caps.clone(),
+            keys: Some(self.keys.clone()),
+        });
+    }
+
+    fn caps_now(&self) -> Caps {
+        Caps {
+            clipboard: self.caps.clipboard,
+            field: self.caps.field,
+            ..self.backend.caps()
+        }
     }
 
     /// The backend's part of the caps can change on its own: a reload, or keys
     /// that turn out not to be there.
     fn report_caps(&mut self) {
-        let now = Caps {
-            clipboard: self.caps.clipboard,
-            field: self.caps.field,
-            ..self.backend.caps()
-        };
+        let now = self.caps_now();
         if now != self.caps {
             self.caps = now.clone();
-            self.out.event(&Event::Caps(now));
+            self.out.event(&Event::Caps {
+                caps: now,
+                keys: None,
+            });
         }
     }
 
     fn recheck(&mut self) -> Value {
-        let report = self.backend.recheck();
-        let keys = self.use_keys(self.asked.clone(), report);
+        // While the keys are free for a recording they stay so.
+        let keys = if self.paused.is_some() {
+            self.keys.clone()
+        } else {
+            let report = self.backend.recheck();
+            self.use_keys(self.asked.clone(), report)
+        };
         let now = self.backend.caps();
         self.caps = Caps {
             clipboard: self.caps.clipboard,
@@ -871,6 +1054,9 @@ impl App {
         }
         self.swallowing = keys.iter().copied().collect();
         self.swallow_asked = Instant::now();
+        if self.paused.is_some() {
+            return Ok(proto::empty());
+        }
         let notes = self.backend.swallow(&keys)?;
         // Re-sent every 10 s: say it once.
         if notes != self.swallow_notes {
@@ -892,16 +1078,17 @@ impl App {
             .inspect_err(|e| log(format!("{e:#}")))
             .ok();
         let process = self.guard.as_ref().map(|g| g.process);
-        self.backend = match self
-            .desktop
-            .start(&self.hud, process, &self.tx, self.rounds)
-        {
-            Ok(b) => b,
-            Err(e) => {
-                self.release_guard();
-                return Err(e);
-            }
-        };
+        self.backend =
+            match self
+                .desktop
+                .start(&self.hud, self.own_pid, process, &self.tx, self.rounds)
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    self.release_guard();
+                    return Err(e);
+                }
+            };
         self.round = Some(self.rounds);
         self.shared_round.store(self.rounds, Ordering::SeqCst);
         self.lease_left = false;
@@ -938,6 +1125,8 @@ impl App {
         self.round = None;
         self.backend = Box::new(Idle::new(self.desktop.clone(), self.caps.clone()));
         self.asked = Roles::default();
+        self.paused = None;
+        self.off.clear();
         self.placement = None;
         self.swallowing.clear();
         self.swallow_down.clear();
@@ -1110,6 +1299,7 @@ impl App {
                 | Request::Deactivate
                 | Request::Recheck
                 | Request::Probe
+                | Request::PauseKeys { .. }
         );
         if self.round.is_none() && !looks {
             self.out
@@ -1131,6 +1321,7 @@ impl App {
                 card,
                 dictate,
             } => Ok(self.set_keys(&talk, &card, &dictate)),
+            Request::PauseKeys { on } => self.pause_keys(on),
             Request::Recheck => Ok(self.recheck()),
             Request::SetupRun { id, step } => {
                 Ok(self.setup_run(step.as_deref().or(id.as_str()).unwrap_or_default()))
@@ -1174,6 +1365,7 @@ impl App {
             let until = [
                 self.machine.deadline(),
                 self.waiting_focus.as_ref().map(|(_, t)| *t),
+                self.paused,
             ]
             .into_iter()
             .flatten()
@@ -1220,6 +1412,10 @@ impl App {
             if self.waiting_focus.as_ref().is_some_and(|(_, t)| now >= *t) {
                 self.settle_focus();
             }
+            if self.paused.is_some_and(|t| now >= t) {
+                log("the recording of a key was never ended");
+                self.resume_keys();
+            }
             if now >= next_tick && self.round.is_none() {
                 next_tick = now + IDLE_TICK;
                 if start_time(self.own_pid) != self.own_start {
@@ -1238,7 +1434,7 @@ impl App {
                 for p in self.backend.tick() {
                     self.problem(p);
                 }
-                self.report_caps();
+                self.report_news();
                 // Some focus changes come without an event (a launcher or a
                 // lock screen takes the keyboard).
                 if self.busy() {
@@ -1269,6 +1465,16 @@ impl App {
     }
 }
 
+/// Hold keys where binds go by key code and can be shared with applications
+/// (sway, Hyprland).
+const BY_CODE: [(&str, &str); 5] = [
+    ("right-modifier", "shared"),
+    ("left-modifier", "shared"),
+    ("modifier-pair", "shared"),
+    ("function", "taken"),
+    ("function-high", "taken"),
+];
+
 /// A watch installed later than this after the key press may have missed
 /// another key. It takes 5 ms; a machine under load needs more. Nobody types
 /// Right Ctrl + C and then stays on Right Ctrl until a hold starts (250 ms at
@@ -1278,7 +1484,7 @@ const WATCH_LATE: Duration = Duration::from_millis(150);
 
 fn check_watch_time(pressed: Instant) -> Result<()> {
     let took = pressed.elapsed();
-    if took > WATCH_LATE {
+    if took > crate::ax::patient(WATCH_LATE) {
         bail!("the computer was too busy ({} ms)", took.as_millis());
     }
     Ok(())
@@ -1291,13 +1497,56 @@ fn check_watch_time(pressed: Instant) -> Result<()> {
 enum Desktop {
     Sway(std::path::PathBuf),
     Hyprland(crate::abort::hypr::Paths),
+    Niri(std::path::PathBuf),
+    Umbriel(std::path::PathBuf),
+    Wayfire(wayfire::Paths),
 }
 
+/// Which compositor this is. A program started from another session's terminal
+/// has that session's variables too, so more than one marker can be set:
+///
+/// 1. a socket that answers and whose name has this very `WAYLAND_DISPLAY` in it
+///    (Umbriel, niri, Wayfire): it cannot be an inherited one, nor one that an
+///    earlier session left in the environment;
+/// 2. sway, when it answers, then Hyprland (the order of `abort-watch`);
+/// 3. any other sign of niri, then of Wayfire.
 fn detect() -> Result<Desktop, String> {
+    if let Some(sock) = umbriel::socket() {
+        return Ok(Desktop::Umbriel(sock));
+    }
+    if let Some(sock) = niri::socket_here() {
+        return Ok(Desktop::Niri(sock));
+    }
+    if let Some(paths) = wayfire::Paths::here() {
+        return Ok(Desktop::Wayfire(paths));
+    }
     match crate::abort::detect() {
         Session::Sway(sock) => Ok(Desktop::Sway(sock)),
         Session::Hyprland(paths) => Ok(Desktop::Hyprland(paths)),
-        Session::Other(why) => Err(format!("Quick write is not available here: {why}")),
+        Session::Other(why) => niri::socket()
+            .map(Desktop::Niri)
+            .or_else(|| wayfire::Paths::any().map(Desktop::Wayfire))
+            .ok_or(why),
+    }
+}
+
+/// Why a desktop cannot be served, and what the user can do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refusal {
+    reason: String,
+    setup: Vec<Setup>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        let setup = Vec::new();
+        Self { reason, setup }
+    }
+}
+
+impl From<anyhow::Error> for Refusal {
+    fn from(e: anyhow::Error) -> Self {
+        format!("{e:#}").into()
     }
 }
 
@@ -1306,18 +1555,41 @@ impl Desktop {
         match self {
             Desktop::Sway(_) => "sway",
             Desktop::Hyprland(_) => "hyprland",
+            Desktop::Niri(_) => "niri",
+            Desktop::Umbriel(_) => "umbriel",
+            Desktop::Wayfire(_) => "wayfire",
+        }
+    }
+
+    /// What users call it.
+    fn title(&self) -> &'static str {
+        match self {
+            Desktop::Sway(_) => "sway",
+            Desktop::Hyprland(_) => "Hyprland",
+            Desktop::Niri(_) => "niri",
+            Desktop::Umbriel(_) => "Umbriel",
+            Desktop::Wayfire(_) => "Wayfire",
         }
     }
 
     /// What could be served here, without changing anything. `clipboard` and
     /// `field` are for the caller.
-    fn look(&self) -> Result<Caps> {
+    fn look(&self) -> Result<Caps, Refusal> {
         let (notes, setup) = match self {
             Desktop::Sway(sock) => {
                 sway::look(sock)?;
                 sway::hints(sock)
             }
             Desktop::Hyprland(p) => (hypr::notes(hypr::check(&p.sock)?), Vec::new()),
+            Desktop::Niri(sock) => return Ok(niri::caps(niri::look(sock)?, None)),
+            Desktop::Umbriel(sock) => {
+                umbriel::look(sock)?;
+                return Ok(umbriel::caps());
+            }
+            Desktop::Wayfire(p) => {
+                wayfire::look_at(p)?;
+                return Ok(wayfire::caps(wayfire::reports_releases(&p.sock)));
+            }
         };
         Ok(Caps {
             keys: "modifier",
@@ -1328,21 +1600,41 @@ impl Desktop {
             hud_over_fullscreen: matches!(self, Desktop::Hyprland(_)),
             window: true,
             field: false,
+            hold_keys: HoldKeys::new(&BY_CODE),
             notes,
             setup,
         })
+    }
+
+    /// A killed process left something in the compositor and nobody has cleaned
+    /// up yet.
+    fn is_stale(&self) -> bool {
+        match self {
+            Desktop::Sway(sock) => sway::record_dir(sock).is_ok_and(|d| sway::has_dead(&d)),
+            Desktop::Hyprland(p) => hypr::record_dir(p).is_ok_and(|d| hypr::has_dead(&d)),
+            Desktop::Niri(_) => niri::record_dir().is_ok_and(|d| niri::has_dead(&d)),
+            Desktop::Umbriel(sock) => {
+                umbriel::record_dir(sock).is_ok_and(|d| umbriel::has_dead(&d))
+            }
+            // Its binds end with the connection.
+            Desktop::Wayfire(_) => false,
+        }
     }
 
     fn windows(&self) -> Result<Arc<dyn Windows>> {
         Ok(match self {
             Desktop::Sway(sock) => sway::windows(sock),
             Desktop::Hyprland(p) => hypr::windows(&p.sock, hypr::is_conf(&p.sock)?),
+            Desktop::Niri(sock) => niri::windows(sock),
+            Desktop::Umbriel(sock) => umbriel::windows(sock),
+            Desktop::Wayfire(p) => wayfire::windows(&p.sock),
         })
     }
 
     fn start(
         &self,
         hud: &HudMatch,
+        own_pid: u32,
         guard: Option<records::Process>,
         tx: &Sender<Msg>,
         round: u32,
@@ -1353,6 +1645,13 @@ impl Desktop {
             Desktop::Sway(sock) => Box::new(sway::Sway::start(sock, hud.clone(), guard, sink)?),
             Desktop::Hyprland(paths) => {
                 Box::new(hypr::Hyprland::start(paths, hud.clone(), guard, sink)?)
+            }
+            Desktop::Niri(sock) => Box::new(niri::Niri::start(sock, hud.clone(), guard, sink)?),
+            Desktop::Umbriel(sock) => {
+                Box::new(umbriel::Umbriel::start(sock, hud.clone(), guard, sink)?)
+            }
+            Desktop::Wayfire(p) => {
+                Box::new(wayfire::Wayfire::start(&p, hud.clone(), own_pid, sink)?)
             }
         })
     }
@@ -1368,13 +1667,18 @@ impl Desktop {
         match self {
             Desktop::Sway(sock) => sway::finish(sock, &sway::record_dir(sock)?, me, guard),
             Desktop::Hyprland(p) => hypr::finish(&p.sock, &hypr::record_dir(p)?, me, guard, hud),
+            Desktop::Niri(sock) => niri::finish(sock, &niri::record_dir()?, me, guard),
+            Desktop::Umbriel(sock) => umbriel::finish(sock, &umbriel::record_dir(sock)?, me, guard),
+            // Its binds ended with the connection of `me`.
+            Desktop::Wayfire(_) => Ok(()),
         }
     }
 
     fn is_gone(&self) -> bool {
         let sock = match self {
-            Desktop::Sway(sock) => sock,
+            Desktop::Sway(sock) | Desktop::Niri(sock) | Desktop::Umbriel(sock) => sock,
             Desktop::Hyprland(p) => &p.sock,
+            Desktop::Wayfire(p) => &p.sock,
         };
         crate::ax::connect(sock).is_err_and(|e| {
             matches!(
@@ -1424,10 +1728,19 @@ impl Backend for Idle {
         KeyReport::default()
     }
 
+    fn bound_again(&mut self) -> Option<KeyReport> {
+        None
+    }
+
     fn recheck(&mut self) -> KeyReport {
         match self.desktop.look() {
             Ok(caps) => self.caps = caps,
-            Err(e) => log(format!("looking again: {e:#}")),
+            Err(e) => {
+                log(format!("looking again: {}", e.reason));
+                if !e.setup.is_empty() {
+                    self.caps.setup = e.setup;
+                }
+            }
         }
         KeyReport::default()
     }
@@ -1507,11 +1820,12 @@ impl Starting {
             .spawn(move || {
                 while still.load(Ordering::SeqCst) {
                     let gone = eof.load(Ordering::SeqCst) || start_time(own_pid) != own_start;
-                    let late = begun.elapsed() > START_LIMIT;
+                    let late = begun.elapsed() > crate::ax::patient(START_LIMIT);
                     if (gone || late) && still.swap(false, Ordering::SeqCst) {
                         if late {
                             let reason = "the desktop does not answer".to_owned();
-                            say(&Event::Unavailable { reason });
+                            let setup = Vec::new();
+                            say(&Event::Unavailable { reason, setup });
                         }
                         // SAFETY: ends the process at once; other threads may
                         // hang in system calls.
@@ -1578,23 +1892,28 @@ fn serve(args: &QuickWriteArgs) -> Result<ExitCode> {
         .name("stdin".into())
         .spawn(move || read_stdin(&lines, &eof))
         .context("cannot read stdin")?;
-    let unavailable = |reason: String| {
+    let unavailable = |why: Refusal| {
         if starting.done() {
-            say(&Event::Unavailable { reason });
+            let Refusal { reason, setup } = why;
+            say(&Event::Unavailable { reason, setup });
         }
         Ok(ExitCode::SUCCESS)
     };
     let desktop = match detect() {
         Ok(d) => d,
-        Err(reason) => return unavailable(reason),
+        Err(why) => {
+            let reason = format!("Quick write is not available here: {why}");
+            return unavailable(reason.into());
+        }
     };
     let closed = tx.clone();
     let out = Out::start(move || drop(closed.send(Msg::StdoutClosed)))?;
     install_panic_hook(tx.clone());
     let field = std::thread::spawn(probe::field_expected);
-    let (mut caps, windows) = match desktop.look().and_then(|c| Ok((c, desktop.windows()?))) {
+    let found = desktop.look().and_then(|c| Ok((c, desktop.windows()?)));
+    let (mut caps, windows) = match found {
         Ok(r) => r,
-        Err(e) => return unavailable(format!("{e:#}")),
+        Err(why) => return unavailable(why),
     };
     caps.clipboard = crate::ax::with_deadline(Duration::from_millis(1500), || Conn::connect().ok())
         .is_some_and(|c| clipboard_available(&c.globals));
@@ -1622,7 +1941,8 @@ fn serve(args: &QuickWriteArgs) -> Result<ExitCode> {
         desktop: desktop.name(),
         caps: caps.clone(),
     });
-    let after_stray = matches!(desktop, Desktop::Hyprland(_));
+    // sway cannot tell the release that follows another key.
+    let after_stray = !matches!(desktop, Desktop::Sway(_));
     let mut app = App {
         backend: Box::new(Idle::new(desktop.clone(), caps.clone())),
         desktop,
@@ -1638,6 +1958,9 @@ fn serve(args: &QuickWriteArgs) -> Result<ExitCode> {
         windows,
         machine: HoldMachine::new(after_stray),
         asked: Roles::default(),
+        keys: json!({"bound": [], "refused": {}, "detail": {}}),
+        off: BTreeSet::new(),
+        paused: None,
         worker: start_worker(worker, out.clone())?,
         out: out.clone(),
         own_pid: args.own_pid,
@@ -1688,52 +2011,44 @@ pub fn run(args: &QuickWriteArgs) -> ExitCode {
 
 /// `doctor.quickWrite`: what `quick-write` could do here. Changes nothing.
 pub fn doctor(clipboard: bool) -> Value {
-    let bounded = |f: Box<dyn FnOnce() -> Result<()> + Send>| {
-        crate::ax::with_deadline(Duration::from_millis(1500), move || {
-            Some(f().map_err(|e| format!("{e:#}")))
-        })
-        .unwrap_or_else(|| Err("the compositor did not answer in time".into()))
-    };
-    let (desktop, result, stale, (notes, setup)) = match crate::abort::detect() {
-        Session::Sway(sock) => {
-            let stale = sway::record_dir(&sock).is_ok_and(|d| sway::has_dead(&d));
-            let hints = sway::hints(&sock);
-            let ok = bounded(Box::new(move || sway::look(&sock)));
-            ("sway", ok, stale, hints)
-        }
-        Session::Hyprland(paths) => {
-            let stale = hypr::record_dir(&paths).is_ok_and(|d| hypr::has_dead(&d));
-            let is_conf = hypr::is_conf(&paths.sock).unwrap_or(false);
-            let ok = bounded(Box::new(move || hypr::check(&paths.sock).map(drop)));
-            ("hyprland", ok, stale, (hypr::notes(is_conf), Vec::new()))
-        }
-        Session::Other(why) => {
-            let niri = std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty());
-            (
-                if niri { "niri" } else { "other" },
-                Err(why),
-                false,
-                (Vec::new(), Vec::new()),
-            )
+    let (name, looked, stale) = match detect() {
+        Err(why) => ("other", Err(why.into()), false),
+        Ok(desktop) => {
+            let (name, stale) = (desktop.name(), desktop.is_stale());
+            let looked =
+                crate::ax::with_deadline(Duration::from_millis(1500), move || Some(desktop.look()))
+                    .unwrap_or_else(|| {
+                        Err(Refusal::from(
+                            "the compositor did not answer in time".to_owned(),
+                        ))
+                    });
+            (name, looked, stale)
         }
     };
-    let available = result.is_ok();
-    let none = |s: &'static str| if available { s } else { "none" };
+    // What the user can do is told in both cases.
+    let (caps, reason, setup) = match looked {
+        Ok(caps) => {
+            let setup = caps.setup.clone();
+            (Some(caps), None, setup)
+        }
+        Err(why) => (None, Some(why.reason), why.setup),
+    };
+    let has = |f: fn(&Caps) -> bool| caps.as_ref().is_some_and(f);
     let mut out = json!({
-        "available": available,
-        "desktop": desktop,
-        "reason": result.err(),
-        "keys": none("modifier"),
-        "stray": available,
-        "swallow": available,
-        "clipboard": available && clipboard,
-        "hud": none("managed"),
-        "hudOverFullscreen": available && desktop == "hyprland",
+        "available": caps.is_some(),
+        "desktop": name,
+        "reason": reason,
+        "keys": caps.as_ref().map_or("none", |c| c.keys),
+        "stray": has(|c| c.stray),
+        "swallow": has(|c| c.swallow),
+        "clipboard": caps.is_some() && clipboard,
+        "hud": caps.as_ref().map_or("none", |c| c.hud),
+        "hudOverFullscreen": has(|c| c.hud_over_fullscreen),
         "stale": stale,
-        "notes": if available { notes } else { Vec::new() },
-        "setup": if available { setup } else { Vec::new() },
+        "notes": caps.map(|c| c.notes).unwrap_or_default(),
+        "setup": setup,
     });
-    if desktop == "hyprland" && hypr::test_unscoped() {
+    if name == "hyprland" && hypr::test_unscoped() {
         out["testUnscoped"] = true.into();
     }
     out
@@ -1770,6 +2085,71 @@ mod tests {
         let d = Decision::default();
         assert!(d.take(Decision::DROPPED));
         assert!(!d.take(Decision::SENT), "given up: no key any more");
+    }
+
+    /// One window after the other has the focus; what was asked for, in order.
+    struct Desk {
+        focus: Mutex<VecDeque<u64>>,
+        locked: bool,
+        asked: Mutex<Vec<&'static str>>,
+    }
+
+    impl Windows for Desk {
+        fn focused(&self) -> Result<Option<Win>> {
+            self.asked.lock().unwrap().push("window");
+            let id = self.focus.lock().unwrap().pop_front();
+            Ok(id.map(|id| Win {
+                id,
+                pid: Some(1),
+                app_id: String::new(),
+                instance: None,
+                title: String::new(),
+                rect: None,
+                content: None,
+                scale: 1.0,
+                workarea: None,
+            }))
+        }
+
+        fn list(&self) -> Result<Vec<Win>> {
+            Ok(Vec::new())
+        }
+
+        fn focus(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn locked(&self) -> Option<bool> {
+            self.asked.lock().unwrap().push("lock");
+            Some(self.locked)
+        }
+    }
+
+    #[test]
+    fn the_last_look_before_a_paste() {
+        let look = |focus: &[u64], locked, password| {
+            let d = Desk {
+                focus: Mutex::new(focus.iter().copied().collect()),
+                locked,
+                asked: Mutex::default(),
+            };
+            let why = wrong_target(&d, 7, |w| {
+                assert_eq!(w.id, 7, "the field of the target");
+                d.asked.lock().unwrap().push("field");
+                password
+            });
+            (why, d.asked.into_inner().unwrap())
+        };
+        let (why, asked) = look(&[7, 7], false, false);
+        assert_eq!(why, None, "also when the field did not answer");
+        assert_eq!(asked, ["window", "field", "lock", "window"]);
+        // The user went on to the password in the same window.
+        assert_eq!(look(&[7, 7], false, true).0, Some(PASSWORD));
+        assert_eq!(look(&[7, 7], true, false).0, Some("the screen is locked"));
+        assert_eq!(look(&[8], false, false).0, Some(OTHER_WINDOW));
+        // While the application answered.
+        assert_eq!(look(&[7, 8], false, false).0, Some(OTHER_WINDOW));
+        assert_eq!(look(&[7], false, false).0, Some(OTHER_WINDOW), "no window");
     }
 
     fn r(x: i32, y: i32, width: i32, height: i32) -> Rect {

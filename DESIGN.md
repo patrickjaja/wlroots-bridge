@@ -912,22 +912,134 @@ key repeat without `--no-repeat` and duplicate binds left by a crash.
 
 `src/quick_write/`: `proto.rs` (wire types), `hold.rs` (key names, delays, stray:
 a pure state machine), `backend.rs` (the compositor trait), `sway.rs`, `hypr.rs`,
-`hypr_conf.rs` (`hyprland.conf`), `clipboard.rs` (data-control), `probe.rs` (identity and verdict), `records.rs`
+`hypr_conf.rs` (`hyprland.conf`), `umbriel.rs`, `wayfire.rs`, `niri.rs`, `niri_conf.rs`
+(reads the user's niri configuration, writes ours), `activity.rs` (input reports,
+Umbriel and Wayfire), `strays.rs` (keys among them, Umbriel), `lockers.rs` (is the
+screen locked?), `clipboard.rs` (data-control), `probe.rs` (identity and verdict), `records.rs`
 (who has what in the compositor), `guard.rs`, `lease.rs`, `mod.rs` (threads, HUD
 placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
 
 - **Hold.** 400 ms for `dictate`, 250 ms for `talk` / `card`, counted from the
   last key of the combination; a shorter press is no event. A first key without
-  a role of its own waits 1 s for the second. A hold always ends: with the
+  a role of its own waits 1 s for the second. Keys that are no modifiers never
+  pair: another hold key pressed while one is down is another key. Where a
+  compositor only knows that some Ctrl is down, the key that was seen going down
+  first says which. A hold always ends: with the
   release, a stray, a reload, a session lock, or after 125 s.
-- **Stray and release.** Hyprland reports the real release after a stray. sway
-  forgets it, so there the hold's `down:false` follows the stray at once, and no
+- **Stray and release.** Everywhere but on sway the real release after a stray is
+  reported. sway forgets it, so there the hold's `down:false` follows the stray at once, and no
   hold starts when the other keys could not be watched within 150 ms (an `error`
   event says so).
 - **Binds.** How they are made and what can go wrong is in the module texts of
   `sway.rs` and `hypr.rs`. The two rules that matter: on sway a release bind is
   never removed or replaced, not even after the end (sway may point at it), on
   Hyprland our binds never share mask and key with a bind of the user.
+- **Keys that are no modifiers** (F8, Pause, Menu ...; measured on every backend
+  with F1, F8, F10, F13, F24, Pause, Scroll Lock, Insert and Menu) would act in
+  the application at every dictation, so they are taken from it. sway: a second
+  bind without a device, which consumes the press; it has no release bind for the
+  reason given under "What stays on sway", and a virtual keyboard's F8 is taken too.
+  Hyprland: the press bind consumes, has the empty modifier mask (Alt+F8 stays the
+  application's) and is `auto_consuming`, because 0.57 withholds every other key from
+  the application while the key of a plain consuming bind is down (measured on
+  0.57.2, not on 0.56.2). A second bind of the same code reports it as another key
+  during the hold of a modifier; its mask leaves out Shift, or removing it would
+  remove the release bind. Umbriel: like the others, binds take there anyway. niri:
+  without `pass-through`. Wayfire: below.
+- **F13 to F24.** Most keymaps call them `XF86Tools`, `XF86Launch5` to `9`,
+  `XF86AudioMicMute` and so on, and other keys send some of those too. Where binds
+  go by key code that does not matter. niri binds by symbol: a key whose symbol is on
+  another key as well is refused (`not-on-keyboard`; F13 and F20 on the usual
+  keymaps). Umbriel binds by symbol and is not checked for that, so they are not
+  offered there, although the binds work.
+- **Which compositor** (`detect`; the order is in the README). A program started
+  from another session's terminal inherits that session's variables. The sockets of
+  Umbriel, niri and Wayfire have the display in their name, which settles it: such
+  a socket, if it answers, comes first. sway's and Hyprland's have not, so they keep
+  the order of `abort-watch`. `abort-watch` serves neither Umbriel, Wayfire nor
+  niri and does not look for them.
+- **Other keys without a bind** (Umbriel, Wayfire). Their binds always take the key
+  from the application, so binding the other keys would lose them.
+  `ext_idle_notifier_v1` version 2 with a timeout of 0 reports every input event,
+  whoever gets it, without saying which it was; it is asked for only while a hold
+  key is down. Mouse motion has to be told apart, by what the compositor offers.
+  Umbriel: a cursor capture session on the same connection (no frame is captured)
+  speaks up in the same batch. Wayfire has no such session: there the pointer
+  position is compared.
+- **Umbriel.** Everything is a run-time configuration value (`config-set` over
+  IPC): nothing is written to a file, and the values outlive a reload. A bind
+  reports by entering a submap and leaving it in the same step. Umbriel withholds
+  a bound key from the application but still sends the modifier state, which is
+  what applications go by for Ctrl+C or AltGr characters (measured: GTK 3 on
+  Wayland and X11, Chromium, foot). The window rule list can
+  only be replaced as a whole: ours is the user's list plus our rule, made again
+  when a `*.toml` in the configuration directory changes (looked at every 5 s,
+  never while the card is up; a file included from elsewhere is only seen at the
+  next `activate`), and the user's own run-time list, if there was one, is kept in
+  the file `rules` beside the records. Umbriel refuses a list that causes any
+  warning, also one about a rule of the user: then `hud` is `none` with the setup
+  step `umbriel-window-rules`.
+- **Wayfire.** Binds belong to the IPC connection, so no records are kept and the
+  guard has nothing to remove; a kill gives every key back. A bind always takes
+  its key: apps do not see the press of a hold key, only the modifier. For that
+  reason a hold key that is no modifier in the user's layout (Compose) is
+  refused. The `release` mode of `command/register-binding` is not used for
+  modifiers: while such a key is down the `command` plugin runs no other bind, the
+  user's included. The release is the modifier change that no bind explains. A key
+  that is no modifier changes none, so F8 has a `release` bind beside its ordinary
+  one, made after it (Wayfire runs them in that order). During such a hold any
+  modifier change is another key, and Escape cancels as one but also reaches the
+  application. Wayfire 0.10 calls the client of a `release` bind when the key goes
+  up, also when that client is gone: killing this process with F8 down crashed
+  0.10.1 within three tries, 0.11.0 not in fifteen. So these keys are offered from
+  0.11.0 on (`api-version` 20260726). Of the
+  input reports, the first one within 150 ms (a key that was down before, going up;
+  a second one is a key that was typed), those a bind or modifier explains,
+  those that moved the pointer, and longer runs of them without a move (the mouse
+  pushed against an edge) are no other key. Without its plugins Wayfire sets no
+  `WAYFIRE_SOCKET`, so `WAYFIRE_CONFIG_FILE` and `XDG_CURRENT_DESKTOP` count as
+  well: the setup step could not be shown otherwise.
+- **A fault in Wayfire** (0.11.0, still on its main branch 2026-12-23): when the
+  `command` plugin is unloaded while an IPC bind exists, the next press of that
+  key crashes Wayfire. A note tells the user.
+- **niri.** Measured on c8c137d. That is after 26.04, but `Version` still says
+  26.04: the `xx_hotkey_manager_v1` global tells. niri has no request to bind a
+  key. All processes of the user share
+  `$XDG_RUNTIME_DIR/claude-quick-write/niri.kdl`, written from their records
+  (`niri/all/<pid>.json`) and included by the user's configuration with
+  `optional=true` (without it niri refuses the configuration when the file is
+  missing after a reboot). `LoadConfigFile` without a path makes niri read a change
+  at once (else within 0.5 s), and the `ConfigLoaded` event says when it is in use:
+  5 to 80 ms, more on a busy computer. A binding starts
+  `quick-write-signal`, which sends one datagram to every `niri/all/<pid>.sock`,
+  with its `NIRI_SOCKET`, so that another niri's keys are ignored; 3 to 5 ms after
+  the key. Press and release are two programs and can arrive the wrong way
+  round: `Edges` sorts them.
+  - Other keys are bound while a hold key is down, by the first symbols of the
+    seat's keymap and as numbers (`Ctrl+0x61`): one name niri does not know would
+    cost the whole file. That is two reloads per press of a hold key. If the
+    bindings are not there within 230 ms the hold does not start.
+  - niri binds symbols, not keys. When another key has the same symbol (Caps Lock
+    as a second AltGr, the Neo layout) the hold key is refused.
+  - A key the user's configuration binds is refused, never overridden; the files
+    are read for that, with everything they include. The keys of niri's window
+    switcher count as the user's.
+  - If niri refuses the file, it is emptied and niri asked again. Still an error:
+    then the user's configuration has one, and the reason says so.
+  - Bindings come before shortcuts that apps registered themselves. During a hold
+    those with the same modifier do not work, and niri revokes the ones made with
+    `xx-hotkey-v1` for good (measured).
+  - A window rule places the card, because niri does not tell what panels take; its
+    bottom centre is remembered for later changes of its size. niri focuses a
+    window on a click even where it has no input region: the focus is handed back
+    (`hud_took_focus`), the click is lost.
+  - Nothing has the focus while the session is locked. That it is locked is seen by
+    the locker's process or logind's `LockedHint`.
+  - Virtual keyboards run bindings too: Computer Use holding Right Ctrl starts a
+    dictation.
+  - Not used: niri offers `org.freedesktop.a11y.KeyboardMonitor` to any program. It
+    would need no include line and no reload, but it is the screen readers'
+    interface and shows every key that is pressed.
 - **Which keyboard.** sway's `binding` event does not name the device, so a
   second keyboard's Right Ctrl cannot be told from the first one's: letting go
   of either ends the hold. Hyprland runs our binds the same way, without a
@@ -964,6 +1076,10 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   Left Ctrl+Escape or Shift+Tab stay the app's. Return with Right Ctrl is
   `ctrl-return` before the hold has begun (if that was asked for) and `return`
   during it.
+- **`pause-keys`.** The backend gets no roles and no taken keys, as if the app had
+  asked for that; what was asked for stays here and is given to it again at the end.
+  Meanwhile `swallow` is only remembered and `recheck` answers with the last
+  result.
 - **Self-check on Hyprland.** After binding, `hyprctl binds` must list exactly
   one press and one release bind per hold key with our mask and flags. If not,
   everything is removed, `set-keys` refuses the roles, and a `caps` line says
@@ -974,6 +1090,27 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   `caps` line does not run in circles.
 - **`caps` event.** Sent when the caps change without a request that answers with
   them: a failed or repaired self-check, a setup step that a reload has done.
+  With `keys` (as in the answer to `set-keys`) when the hold keys were bound again
+  without a request and the outcome is another one: the user took a key for
+  something else, or gave it back.
+- **Two profiles with the same key.** Nobody removes a bind another process needs.
+  sway and Umbriel: the records say who needs what. niri: the file is written from
+  all records. Wayfire: binds belong to the connection (of two processes with the
+  same function key the first one gets it, and the other when that one lets go).
+  Hyprland: the binds of two processes differ in their modifier mask, except the
+  press bind of a key that is no modifier, which has none. With an `hyprland.conf`
+  `unbind` takes both, so the other one is added again in the same request. It would
+  take a bind of the user in a submap as well, so F8 is refused when there is one
+  for `code:74` without modifiers, and an `unbind` that would hit one made later is
+  not sent: ours stays, also after the helper has ended, and keeps F8 from all apps
+  until the next reload. The helper stops counting its presses, never adds a second
+  one, and refuses the key at its next look (a new keyboard, `recheck`). With
+  Lua, 0.56 has no code for a `code:` bind, and `remove()` erases every `code:` bind
+  with the same modifiers, the user's too: there that bind is only switched off,
+  and used again by whoever wants the key next.
+- **A key the user takes later.** sway, Hyprland and niri tell of a reload. On
+  Umbriel (its answer to `config-get`) and Wayfire (time and size of the
+  configuration file) it is looked for every 5 s.
 - **A hanging app.** Taken keys go back after 30 s without a `swallow` request.
 - **Passive until `activate`.** Before it the process reads versions,
   configuration and the clipboard protocols, no more: no bind, rule, lease,
@@ -982,6 +1119,15 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   record that names it. `field` is a guess before `activate` (is the
   accessibility bus installed?): asking the bus could give back a lease a killed
   process left. `doctor` looks the same way.
+- **Lock.** Hyprland tells at any time. The others are asked (processes, logind)
+  only while Quick write is in use - a hold, taken keys, a card - and until a lock
+  that was seen has ended.
+- **Last look before a paste** (`wrong_target`). When the virtual keyboard is
+  ready and before its first key: the focused window, its field, the lock, and the
+  window again, because the application takes the longest to answer. A password
+  field, a lock or another window: `pasted:false`, no key. A field that does not
+  answer within 250 ms stops nothing. It adds 7 to 8 ms (medians of 20 pastes with
+  GTK 3 on all five desktops), 250 ms when the application hangs.
 - **Start.** stdin and `--own-pid` are watched from the beginning, and a start
   that takes longer than 4 s ends as `unavailable`. State is never collected
   before it is reported: focus and lock are read when they are written out.
@@ -998,12 +1144,13 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   and class). Process name = `/proc/<pid>/comm`, or the executable's name when
   comm is cut at 15 bytes; `exe` = name of `/proc/<pid>/exe`, else comm (KeePassXC
   forbids reading `exe`). `listedId` = full path, absent when unreadable.
-- **Window ids.** sway: container id. Hyprland: `stableId`, a counter that is
+- **Window ids.** sway: container id. Umbriel: the first 52 bits of the window's random
+  128-bit identifier. Hyprland: `stableId`, a counter that is
   never reused (the window address is).
 - Pixels on the wire are physical: logical times the scale of the window's own
   output, given as `scale`.
 - **Paste.** The keyboard is created first; then the last look (still that
-  window, not locked, read from stdin less than 2.5 s ago, `PASTE_AGE`), then the
+  window, no password field, not locked, read from stdin less than 2.5 s ago, `PASTE_AGE`), then the
   keys. `pasted: false` means that no key was sent and none will be. Apps go
   by our own keymap; Hyprland looks its binds up by position in the user's
   first layout. Which key is pressed (`src/input/layout.rs`, the same rule in every
@@ -1016,7 +1163,12 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   configured layouts lead to the same key. With an input method (fcitx5) the seat
   keeps our own tiny keymap after a paste until the next key press: then the
   layouts read last count, until the configuration is reloaded. A keymap that was
-  never readable: no key. `pasted: false` says why in `reason`.
+  never readable: no key, except on sway. sway has none to tell after the last
+  virtual keyboard has gone, until a key gets as far as an application, and with F8
+  as hold key none does. There the standard V key is pressed unless a bind of the
+  user goes by position (`bindcode Ctrl+55`, `bindsym --to-code Ctrl+...`): sway
+  looks symbols up in the pressing keyboard's own keymap. `pasted: false` says why
+  in `reason`.
 - **Launchers (Hyprland).** While a layer surface has the keyboard, Hyprland
   still names the last window as active, in its IPC and to the
   foreign-toplevel protocol, and `j/layers` does not say who has the keyboard.
@@ -1029,8 +1181,8 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   else". The selection
   ends with the process, as with any Wayland client.
 - **Session lock.** Hyprland tells (`j/locked`), and nothing counts as focused
-  while it is locked. sway does not: there a running swaylock, gtklock or waylock
-  counts, also under its nixpkgs name (`.swaylock-wrapped`; looked for during a hold, and for `probe` and `paste`). A hold cannot
+  while it is locked. sway does not: there a running swaylock, gtklock, waylock or
+  hyprlock counts, also under its nixpkgs name (`.swaylock-wrapped`; looked for while Quick write is in use, and for `probe` and `paste`). A hold cannot
   start while locked.
 - **`--ax-lease`.** cu-atspi's `IsEnabled` lease with this process as holder; the
   guard gives it back after a kill.

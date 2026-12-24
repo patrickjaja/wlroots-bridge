@@ -437,7 +437,7 @@ pub struct Clipboard {
     wake: OwnedFd,
 }
 
-fn pipe() -> Result<(OwnedFd, OwnedFd)> {
+pub(super) fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     use std::os::fd::FromRawFd;
     let mut fds = [0; 2];
     // SAFETY: room for the two descriptors pipe2 returns.
@@ -477,7 +477,7 @@ fn write_all(fd: OwnedFd, mut bytes: &[u8], budget: Duration) -> std::io::Result
 }
 
 /// Wait until one of `fds` is readable (or closed). Which ones are.
-fn poll<const N: usize>(fds: [i32; N], timeout: Option<Duration>) -> [bool; N] {
+pub(super) fn poll<const N: usize>(fds: [i32; N], timeout: Option<Duration>) -> [bool; N] {
     wait_for(fds, libc::POLLIN, timeout)
 }
 

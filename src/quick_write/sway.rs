@@ -15,6 +15,10 @@
 //! keys are down every other key code is bound with their modifier prefix and
 //! reports `stray`.
 //!
+//! A hold key that is no modifier (F8) would act in the application at every
+//! press, so it is also bound without a device, which consumes it (see below).
+//! That bind only takes: the device pass reports.
+//!
 //! **Swallowed keys.** A bind without a device runs in the group pass and does
 //! consume the key. Its end is reported together with its press: a release bind
 //! in the group pass is not inert. It would have to stay (next paragraph), and
@@ -48,7 +52,6 @@
 //! carried out: such a bind stays recorded and is dealt with again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,11 +62,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::backend::{Backend, HudMatch, KeyReport, Raw, RawSink, Refresh, Win, Windows};
-use super::hold::{Combo, KeyEvent, RightKey, Roles};
-use super::proto::{Caps, Setup, SwallowKey};
+use super::hold::{Combo, HoldKey, KeyEvent, Modifier, Roles};
+use super::lockers;
+use super::proto::{Caps, HoldKeys, Refused, Setup, SwallowKey};
 use super::records::{self, Records};
 use crate::abort::sway as ipc;
 use crate::abort::swayconf;
+use crate::input::layout::STANDARD_V;
 use crate::output::Rect;
 
 /// First word after `nop` in everything this module binds.
@@ -125,15 +130,21 @@ impl Bind {
     fn remove(&self) -> String {
         self.spec("unbind")
     }
+
+    /// Made by [`swallow_bind`].
+    fn is_swallow(&self) -> bool {
+        self.tag.starts_with("sd ")
+    }
 }
 
 /// Modifier names a held key can put on the next key. Right Alt depends on
 /// the layout: `Mod5` as AltGr, `Mod1` as a second Alt, none as Compose.
-fn modifiers(key: RightKey) -> &'static [&'static str] {
-    match key {
-        RightKey::Control => &["Ctrl"],
-        RightKey::Shift => &["Shift"],
-        RightKey::Option => &["Mod5", "Mod1"],
+fn modifiers(key: HoldKey) -> &'static [&'static str] {
+    match key.modifier() {
+        Some(Modifier::Control) => &["Ctrl"],
+        Some(Modifier::Shift) => &["Shift"],
+        Some(Modifier::Option) => &["Mod5", "Mod1"],
+        None => &[],
     }
 }
 
@@ -142,7 +153,7 @@ fn prefixes(held: &Combo) -> Vec<String> {
     let mut out = vec![String::new()];
     for key in held {
         let mut names: Vec<String> = modifiers(*key).iter().map(|m| format!("{m}+")).collect();
-        if *key == RightKey::Option {
+        if matches!(key.modifier(), Some(Modifier::Option) | None) {
             names.push(String::new());
         }
         out = out
@@ -239,6 +250,26 @@ fn hold_bind(device: &str, combo: &str, release: bool) -> Bind {
     }
 }
 
+/// First word of the tag of [`take_bind`].
+const TAKE: &str = "take";
+
+/// Keeps the hold key `code` from applications.
+fn take_bind(code: u8) -> Bind {
+    Bind {
+        device: None,
+        code: true,
+        release: false,
+        combo: code.to_string(),
+        tag: format!("{TAKE} {code}"),
+    }
+}
+
+/// Every key the modifier of `key` can come from.
+fn alike(key: HoldKey) -> impl Iterator<Item = HoldKey> {
+    let same = move |k: &HoldKey| k.modifier() == key.modifier();
+    HoldKey::MODIFIERS.into_iter().filter(same)
+}
+
 fn stray_bind(device: &str, combo: &str) -> Bind {
     Bind {
         device: Some(device.to_owned()),
@@ -266,20 +297,20 @@ fn hud_rules(hud: &HudMatch) -> Vec<String> {
 
 // ------------------------------------------------------------------ events
 
-/// `Ctrl+62` -> Right Shift pressed with Control down.
-fn parse_hold_combo(combo: &str) -> Option<(RightKey, Option<RightKey>)> {
+/// `Ctrl+62` -> Right Shift pressed with Control down, whichever that is.
+fn parse_hold_combo(combo: &str) -> Option<(HoldKey, Option<HoldKey>)> {
     let (with, code) = match combo.rsplit_once('+') {
         None => (None, combo),
         Some((m, code)) => (
             Some(
-                RightKey::ALL
+                HoldKey::MODIFIERS
                     .into_iter()
                     .find(|k| modifiers(*k).contains(&m))?,
             ),
             code,
         ),
     };
-    Some((RightKey::from_code(code.parse().ok()?)?, with))
+    Some((HoldKey::from_code(code.parse().ok()?)?, with))
 }
 
 /// The command of a `binding` event as raw events of ours.
@@ -299,6 +330,8 @@ fn parse_command(command: &str) -> Option<Vec<Raw>> {
             Some(vec![Raw::Key(KeyEvent::Press { key, with })])
         }
         "up" => Some(vec![Raw::Key(KeyEvent::Release)]),
+        // Reported by the device's own bind, or a virtual keyboard's key.
+        TAKE => Some(Vec::new()),
         "sd" => {
             let key = SWALLOW_KEYS.into_iter().find(|k| k.vk() == arg)?;
             Some(vec![Raw::Swallowed(key, true), Raw::Swallowed(key, false)])
@@ -461,11 +494,20 @@ impl Windows for SwayWindows {
         active_layout(&ipc::request(&self.sock, ipc::GET_INPUTS, "").ok()?)
     }
 
+    fn position_matters(&self) -> bool {
+        let state = ipc::request(&self.sock, ipc::GET_BINDING_STATE, "");
+        let mode = state.ok();
+        let mode = mode.as_ref().and_then(|v| v.get("name")?.as_str());
+        // Only the binds of this mode are read.
+        mode != Some(DEFAULT_MODE)
+            || read_user_binds(&self.sock).map_or(true, |u| u.ctrl_v_by_position())
+    }
+
     /// sway's IPC does not tell, and still names the last window as focused.
     /// A running lock program is a sure enough sign to hold keys back; none
     /// proves nothing.
     fn locked(&self) -> Option<bool> {
-        lock_program_runs(Path::new("/proc"), &self.sock).then_some(true)
+        lock_program_runs(&self.sock).then_some(true)
     }
 }
 
@@ -484,39 +526,14 @@ fn active_layout(inputs: &Value) -> Option<usize> {
         .ok()
 }
 
+fn lock_program_runs(sock: &Path) -> bool {
+    lockers::running(&lockers::ANY, "SWAYSOCK", sock)
+}
+
 pub fn windows(sock: &Path) -> Arc<dyn Windows> {
     Arc::new(SwayWindows {
         sock: sock.to_owned(),
     })
-}
-
-/// Screen lockers for sway: they run exactly as long as the screen is locked.
-const LOCK_PROGRAMS: [&str; 3] = ["swaylock", "gtklock", "waylock"];
-
-fn lock_program_runs(proc_dir: &Path, sock: &Path) -> bool {
-    // One that names another sway locks that one.
-    let elsewhere = |dir: &Path| {
-        std::fs::read(dir.join("environ")).is_ok_and(|env| {
-            env.split(|b| *b == 0)
-                .find_map(|v| v.strip_prefix(b"SWAYSOCK="))
-                .is_some_and(|s| s != sock.as_os_str().as_bytes())
-        })
-    };
-    std::fs::read_dir(proc_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            name.to_str()
-                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .map(|e| e.path())
-        .filter(|p| {
-            std::fs::read_to_string(p.join("comm"))
-                .is_ok_and(|c| LOCK_PROGRAMS.contains(&super::probe::unwrapped(c.trim_end())))
-        })
-        .any(|p| !elsewhere(&p))
 }
 
 fn one(sock: &Path, cmd: &str) -> Result<()> {
@@ -533,6 +550,8 @@ fn one(sock: &Path, cmd: &str) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UserBind {
     code: bool,
+    /// A symbol, bound where the configured layout has it.
+    to_code: bool,
     device: String,
     flags: Vec<String>,
     mods: BTreeSet<&'static str>,
@@ -562,9 +581,20 @@ pub fn canonical_key(name: &str) -> String {
         "0xffe2" => "shift_r",
         "0xffea" => "alt_r",
         "0xfe03" => "iso_level3_shift",
-        _ => return lower,
+        _ => return key_by_number(&lower).unwrap_or(lower),
     };
     known.to_owned()
+}
+
+/// `0xffc5` -> `f8`
+fn key_by_number(name: &str) -> Option<String> {
+    let n = u32::from_str_radix(name.strip_prefix("0x")?, 16).ok()?;
+    let name = xkeysym::Keysym::new(n).name()?;
+    let name = name.strip_prefix("XF86XK_").map_or_else(
+        || name.strip_prefix("XK_").unwrap_or(name).to_owned(),
+        |rest| format!("XF86{rest}"),
+    );
+    Some(name.to_ascii_lowercase())
 }
 
 /// A key combination: canonical modifiers and keys.
@@ -580,6 +610,8 @@ fn split_combo(combo: &str) -> (BTreeSet<&'static str>, BTreeSet<String>) {
             "mod3" => "Mod3",
             "mod2" => "Mod2",
             "lock" => "Lock",
+            // A keyboard layout, not a key: taken as if it were on.
+            "group1" | "group2" | "group3" | "group4" => continue,
             _ => {
                 keys.insert(canonical_key(part));
                 continue;
@@ -590,7 +622,7 @@ fn split_combo(combo: &str) -> (BTreeSet<&'static str>, BTreeSet<String>) {
     (mods, keys)
 }
 
-fn is_key(code: bool, name: &str, key: RightKey) -> bool {
+fn is_key(code: bool, name: &str, key: HoldKey) -> bool {
     if code {
         name == key.code().to_string()
     } else {
@@ -616,6 +648,7 @@ impl UserBind {
         let file = f.file.rsplit('/').next().unwrap_or(&f.file);
         Self {
             code: f.code,
+            to_code: f.to_code,
             device: f.device.clone(),
             flags: f.flags.clone(),
             mods,
@@ -639,8 +672,8 @@ impl UserBind {
             && (self.mods.clone(), self.keys.clone()) == split_combo(&b.combo)
     }
 
-    /// Does it fire for our hold combo?
-    fn is_hold(&self, ours: &str) -> bool {
+    /// Does it fire for `ours`, one of the binds for the keys `held`?
+    fn is_hold(&self, ours: &str, held: &Combo) -> bool {
         let Some((key, with)) = parse_hold_combo(ours) else {
             return false;
         };
@@ -651,11 +684,11 @@ impl UserBind {
                 let as_modifier = one_key
                     && self.mods.len() == 1
                     && self.mods.iter().all(|m| modifiers(first).contains(m));
+                let named = |want| self.keys.iter().any(|k| is_key(self.code, k, want));
                 let as_keys = self.mods.is_empty()
                     && self.keys.len() == 2
-                    && [key, first]
-                        .iter()
-                        .all(|want| self.keys.iter().any(|k| is_key(self.code, k, *want)));
+                    && named(key)
+                    && alike(first).any(|k| held.contains(&k) && named(k));
                 as_modifier || as_keys
             }
         }
@@ -679,6 +712,24 @@ impl UserBind {
 }
 
 impl UserBinds {
+    /// Can one of them run when Ctrl is pressed with whatever key is where V is on
+    /// a standard keyboard? A symbol is looked up in the pressing keyboard's own
+    /// keymap, but `--to-code` turns it into a position of the configured layout.
+    fn ctrl_v_by_position(&self) -> bool {
+        const LEFT_CTRL: &str = "37";
+        let v = STANDARD_V.to_string();
+        self.binds.iter().any(|b| {
+            let with_ctrl =
+                b.mods.iter().eq(["Ctrl"].iter()) || b.mods.is_empty() && b.keys.len() > 1;
+            with_ctrl
+                && if b.code {
+                    b.keys.iter().all(|k| *k == v || k == LEFT_CTRL) && b.keys.contains(&v)
+                } else {
+                    b.to_code
+                }
+        })
+    }
+
     fn owns(&self, b: &Bind) -> bool {
         self.binds.iter().any(|u| u.same_signature(b))
     }
@@ -723,8 +774,15 @@ impl Data {
             .into_iter()
             .filter(|k| self.swallow.contains(k.vk()));
         self.hold_binds(false)
+            .chain(self.takes())
             .chain(swallow.map(swallow_bind))
             .collect()
+    }
+
+    fn takes(&self) -> impl Iterator<Item = Bind> {
+        let keys = self.holds.iter().filter_map(|c| parse_hold_combo(c));
+        keys.filter(|(key, _)| !key.is_modifier())
+            .map(|(key, _)| take_bind(key.code()))
     }
 
     fn releases(&self) -> BTreeSet<Bind> {
@@ -735,8 +793,13 @@ impl Data {
     fn watch_binds(&self) -> Vec<Bind> {
         let mut held: BTreeSet<Combo> = BTreeSet::new();
         for c in &self.holds {
-            if let Some((key, with)) = parse_hold_combo(c) {
-                held.insert([Some(key), with].into_iter().flatten().collect());
+            match parse_hold_combo(c) {
+                // Either key can have been the first one.
+                Some((key, Some(first))) => {
+                    held.extend(alike(first).map(|f| Combo::from([f, key])));
+                }
+                Some((key, None)) => drop(held.insert(Combo::from([key]))),
+                None => {}
             }
         }
         let mut out = Vec::new();
@@ -760,8 +823,12 @@ impl Data {
         if let Some(d) = &b.device {
             self.devices.insert(d.clone());
             self.holds.insert(b.combo.clone());
-        } else if let Some((_, vk)) = b.tag.split_once(' ') {
-            self.swallow.insert(vk.to_owned());
+            return;
+        }
+        match b.tag.split_once(' ') {
+            Some((TAKE, _)) => drop(self.holds.insert(b.combo.clone())),
+            Some((_, vk)) => drop(self.swallow.insert(vk.to_owned())),
+            None => {}
         }
     }
 }
@@ -1038,7 +1105,8 @@ fn clean_dead(sock: &Path, records: &Records, user: Option<&UserBinds>) -> Resul
         return Ok(());
     }
     let _lock = records.lock()?;
-    let all = records.others::<Data>();
+    // With this process: what it has itself is needed as well.
+    let all = records.all::<Data>();
     for e in all.iter().filter(|e| todo(e)) {
         super::log(format!(
             "removing binds left by a killed process ({})",
@@ -1115,7 +1183,8 @@ fn notes() -> Vec<String> {
         "If another key is still down when you press the Quick write key, for example while typing fast, the hold does not start. Press the key again.",
         "Clicking a mouse button while you hold the Quick write key does not cancel the dictation. Pressing any other key does.",
         "The Quick write card is not shown above fullscreen apps on sway.",
-        "If your screen locker is not swaylock, gtklock or waylock, Quick write cannot tell that the screen is locked. Let go of the key before you lock.",
+        "If the Quick write key is a function key such as F8, apps do not get that key from Computer Use either.",
+        "If your screen locker is not swaylock, gtklock, waylock or hyprlock, Quick write cannot tell that the screen is locked. Let go of the key before you lock.",
         "Do not let a script or \"swaymsg reload\" reload the sway configuration while you hold the Quick write key: a fault in sway can end your session. Reloading with a keyboard shortcut is fine.",
         "After Claude is closed, sway keeps a few inactive key bindings of Claude and the window rules of the Quick write card until its configuration is reloaded. The key bindings do nothing, and the rules apply to that card only.",
     ]
@@ -1200,6 +1269,8 @@ pub struct Sway {
     failed: bool,
     /// They were not bound again after a reload: `tick` does it.
     rebind: bool,
+    /// See [`Backend::bound_again`].
+    news: Option<KeyReport>,
     watching: bool,
     /// Watch binds that may be up, and the taken keys with a hold's modifiers.
     watch: BTreeSet<Bind>,
@@ -1271,6 +1342,7 @@ impl Sway {
             unsure: BTreeSet::new(),
             failed: false,
             rebind: false,
+            news: None,
             watching: false,
             roles: Roles::default(),
             cleaned: Instant::now(),
@@ -1442,19 +1514,17 @@ impl Sway {
         let mut report = KeyReport::default();
         for (role, combo) in &roles.0 {
             let alone = Roles(BTreeMap::from([(*role, combo.clone())]));
-            let why = match &self.user {
-                None => Some("your sway configuration could not be read".to_owned()),
+            let why: Option<Refused> = match &self.user {
+                None => Some("your sway configuration could not be read".to_owned().into()),
                 Some(u) if u.grouping_off => Some(
-                    "your sway configuration contains \"keyboard_grouping none\"; with it the key would no longer reach your apps"
-                        .to_owned(),
+                    "your sway configuration contains \"keyboard_grouping none\"; with it the keys you press would no longer reach your apps"
+                        .to_owned()
+                        .into(),
                 ),
                 Some(u) => hold_combos(&alone).into_iter().find_map(|c| {
-                    let b = u.binds.iter().find(|b| b.is_hold(&c))?;
+                    let b = u.binds.iter().find(|b| b.is_hold(&c, combo))?;
                     let key = parse_hold_combo(&c).map_or("the key", |(k, _)| k.label());
-                    Some(format!(
-                        "{key} is already used by your sway configuration ({})",
-                        b.shown
-                    ))
+                    Some(Refused::owned(key, "sway", &b.shown))
                 }),
             };
             match why {
@@ -1482,22 +1552,25 @@ impl Sway {
                 Err(e) => super::log(format!("cannot list keyboards: {e:#}")),
             }
         }
+        let mut busy = false;
         let failed = match self.sync(fresh) {
             Ok(refused) => refused
                 .into_iter()
-                .find(|(b, _)| b.device.is_some())
+                .find(|(b, _)| !b.is_swallow())
                 .map(|(b, e)| format!("sway refused to bind {}: {e}", b.combo)),
             Err(e) => {
                 self.failed = true;
+                // Another process has the lock: `tick` tries again.
+                busy = e.is::<records::Busy>();
+                self.rebind = busy;
                 Some(format!("{e:#}"))
             }
         };
         if let Some(e) = failed.filter(|_| !report.bound.is_empty()) {
-            for role in std::mem::take(&mut report.bound) {
-                report.refused.insert(role, e.clone());
-            }
+            report.fail(&e);
             self.mine.holds.clear();
-            if let Err(e) = self.sync(fresh) {
+            // Busy: nothing was done, and `tick` goes on.
+            if !busy && let Err(e) = self.sync(fresh) {
                 super::log(format!("undoing the binds: {e:#}"));
             }
         }
@@ -1579,6 +1652,7 @@ impl Backend for Sway {
             hud_over_fullscreen: false,
             window: true,
             field: false,
+            hold_keys: HoldKeys::new(&super::BY_CODE),
             notes: notes(),
             setup: self
                 .needs_reload
@@ -1595,6 +1669,10 @@ impl Backend for Sway {
 
     fn recheck(&mut self) -> KeyReport {
         self.reread(false)
+    }
+
+    fn bound_again(&mut self) -> Option<KeyReport> {
+        self.news.take()
     }
 
     fn watch(&mut self, held: &Combo, pressed: Instant) -> Result<()> {
@@ -1652,11 +1730,7 @@ impl Backend for Sway {
         }
         if ours != self.mine.swallow || self.dirty {
             self.mine.swallow = ours;
-            if let Some((b, e)) = self
-                .sync(false)?
-                .into_iter()
-                .find(|(b, _)| b.device.is_none())
-            {
+            if let Some((b, e)) = self.sync(false)?.into_iter().find(|(b, _)| b.is_swallow()) {
                 bail!("sway refused to take {}: {e}", b.combo);
             }
         }
@@ -1686,7 +1760,7 @@ impl Backend for Sway {
     }
 
     fn locked(&self) -> Option<bool> {
-        Some(lock_program_runs(Path::new("/proc"), &self.sock))
+        Some(lock_program_runs(&self.sock))
     }
 
     fn refresh(&mut self, what: Refresh) -> Vec<String> {
@@ -1735,9 +1809,8 @@ impl Backend for Sway {
                         problems.push(format!("{e:#}"));
                     }
                 }
-                for (role, why) in report.refused {
-                    problems.push(format!("the {} key is off: {why}", role.as_str()));
-                }
+                problems.extend(report.problems());
+                self.news = Some(report);
                 return problems;
             }
         }
@@ -1761,7 +1834,7 @@ impl Backend for Sway {
 
     fn tick(&mut self) -> Vec<String> {
         if self.user.is_none() || self.rebind {
-            self.reread(false);
+            self.news = Some(self.reread(false));
             self.rebind = self.failed;
         }
         if self.hud_dirty
@@ -1881,21 +1954,21 @@ mod tests {
             (Role::Dictate, "right-control"),
             (Role::Talk, "right-control+right-shift"),
         ]));
-        let s = stray_combos(&Combo::from([RightKey::Control]), &taken);
+        let s = stray_combos(&Combo::from([HoldKey::RightControl]), &taken);
         assert!(s.contains(&"Ctrl+54".to_owned()));
         assert!(!s.contains(&"Ctrl+62".to_owned()), "the talk combination");
         assert!(!s.contains(&"Ctrl+105".to_owned()), "the held key itself");
         assert_eq!(s.len(), 247 - 2);
         // Without the talk role Right Shift is a key like any other.
-        let s = stray_combos(&Combo::from([RightKey::Control]), &BTreeSet::new());
+        let s = stray_combos(&Combo::from([HoldKey::RightControl]), &BTreeSet::new());
         assert!(s.contains(&"Ctrl+62".to_owned()));
         // Right Alt: AltGr, Alt, or no modifier at all.
-        let s = stray_combos(&Combo::from([RightKey::Option]), &BTreeSet::new());
+        let s = stray_combos(&Combo::from([HoldKey::RightOption]), &BTreeSet::new());
         for c in ["Mod5+24", "Mod1+24", "24"] {
             assert!(s.contains(&c.to_owned()), "{c}");
         }
         let s = stray_combos(
-            &Combo::from([RightKey::Control, RightKey::Shift]),
+            &Combo::from([HoldKey::RightControl, HoldKey::RightShift]),
             &BTreeSet::new(),
         );
         assert!(s.contains(&"Ctrl+Shift+54".to_owned()));
@@ -1913,22 +1986,22 @@ mod tests {
         assert_eq!(
             ev("nop claude-qw down 105"),
             key(KeyEvent::Press {
-                key: RightKey::Control,
+                key: HoldKey::RightControl,
                 with: None
             })
         );
         assert_eq!(
             ev("nop claude-qw down Ctrl+62"),
             key(KeyEvent::Press {
-                key: RightKey::Shift,
-                with: Some(RightKey::Control)
+                key: HoldKey::RightShift,
+                with: Some(HoldKey::RightControl)
             })
         );
         assert_eq!(
             ev("nop claude-qw down Mod1+105"),
             key(KeyEvent::Press {
-                key: RightKey::Control,
-                with: Some(RightKey::Option)
+                key: HoldKey::RightControl,
+                with: Some(HoldKey::RightOption)
             })
         );
         assert_eq!(ev("nop claude-qw up Ctrl+62"), key(KeyEvent::Release));
@@ -1937,7 +2010,7 @@ mod tests {
             ev("nop claude-qw sd ctrl-return"),
             [true, false].map(|down| Raw::Swallowed(SwallowKey::CtrlReturn, down))
         );
-        for other in ["nop claude-cu-abort", "exec foot", "nop claude-qw down 37"] {
+        for other in ["nop claude-cu-abort", "exec foot", "nop claude-qw down 38"] {
             assert_eq!(ev(other), vec![Raw::OtherBind], "{other}");
         }
     }
@@ -1988,7 +2061,8 @@ mod tests {
         let hit = |line: &str, ours: &str| {
             let u = user(&format!("{line} exec x\n"));
             assert_eq!(u.binds.len(), 1, "{line}");
-            u.binds[0].is_hold(ours)
+            let held = Combo::from([HoldKey::RightControl, HoldKey::RightShift]);
+            u.binds[0].is_hold(ours, &held)
         };
         assert!(hit("bindsym Control_R", "105"));
         assert!(hit("bindsym 0xffe4", "105"));
@@ -2002,6 +2076,10 @@ mod tests {
         assert!(hit("bindsym Control_R+Shift_R", "Ctrl+62"));
         assert!(!hit("bindsym Ctrl+Shift+Shift_R", "Ctrl+62"));
         assert!(!hit("bindsym Ctrl+c", "Ctrl+62"));
+        assert!(!hit("bindsym Control_L+Shift_R", "Ctrl+62"), "the left one");
+        assert!(hit("bindsym F8", "74") && hit("bindsym --release 0xffc5", "74"));
+        assert!(hit("bindcode 74", "74") && !hit("bindsym Ctrl+F8", "74"));
+        assert!(hit("bindsym XF86Tools", "191"), "F13 in most keymaps");
     }
 
     #[test]
@@ -2019,6 +2097,32 @@ mod tests {
         assert!(!hit("bindsym Control+Return", SwallowKey::Return));
         assert!(!hit("bindsym Mod4+Tab", SwallowKey::Tab));
         assert!(!hit("bindsym --release Tab", SwallowKey::Tab));
+    }
+
+    #[test]
+    fn binds_that_go_by_the_position_of_ctrl_v() {
+        for none in [
+            "",
+            "bindsym Ctrl+v exec x",
+            "bindsym Ctrl+k exec x",
+            "bindcode 55 exec x",
+            "bindcode Ctrl+54 exec x",
+            "bindcode Mod4+Ctrl+55 exec x",
+            "bindsym --to-code Mod4+v exec x",
+            "bindsym --to-code F9 exec x",
+        ] {
+            assert!(!user(none).ctrl_v_by_position(), "{none}");
+        }
+        for some in [
+            "bindcode Ctrl+55 exec x",
+            "bindcode 37+55 exec x",
+            "bindsym --to-code Ctrl+k exec x",
+            // sway keeps both, on Dvorak and US for different keys.
+            "bindsym --to-code Ctrl+k exec x\nbindsym Ctrl+k exec y",
+            "bindcode Group1+Ctrl+55 exec x",
+        ] {
+            assert!(user(some).ctrl_v_by_position(), "{some}");
+        }
     }
 
     #[test]
@@ -2105,36 +2209,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_programs() {
-        let d = std::env::temp_dir().join(format!("wlroots-bridge-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        let put = |pid: &str, comm: &str| {
-            std::fs::create_dir_all(d.join(pid)).unwrap();
-            std::fs::write(d.join(pid).join("comm"), format!("{comm}\n")).unwrap();
-        };
-        put("10", "bash");
-        put("self", "swaylock");
-        let ours = Path::new("/run/sway.1");
-        assert!(!lock_program_runs(&d, ours));
-        put("11", "swaylock");
-        assert!(lock_program_runs(&d, ours));
-        // nixpkgs; the kernel cuts the name at 15 bytes.
-        for nix in [".swaylock-wrapp", ".gtklock-wrappe", ".waylock-wrappe"] {
-            put("11", nix);
-            assert!(lock_program_runs(&d, ours), "{nix}");
-        }
-        // Another sway (one inside the other) has its own locker.
-        let env = |sock: &str| {
-            std::fs::write(d.join("11/environ"), format!("A=1\0SWAYSOCK={sock}\0")).unwrap();
-        };
-        env("/run/sway.2");
-        assert!(!lock_program_runs(&d, ours));
-        env("/run/sway.1");
-        assert!(lock_program_runs(&d, ours));
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn tree() {
         let t = json!({"type":"root","id":1,"nodes":[{"type":"output","id":2,"name":"DP-1","scale":1.5,
           "rect":{"x":0,"y":0,"width":1280,"height":720},"nodes":[
@@ -2155,5 +2229,58 @@ mod tests {
         assert_eq!(w.content.unwrap().x, 2);
         assert_eq!(wins[1].app_id, "XTerm");
         assert_eq!(wins[1].instance.as_deref(), Some("xterm"));
+    }
+
+    #[test]
+    fn a_function_key_is_taken() {
+        let r = roles(&[(Role::Dictate, "f8")]);
+        let mut d = Data {
+            devices: BTreeSet::from([KBD.to_owned()]),
+            holds: hold_combos(&r),
+            ..Data::default()
+        };
+        let take = take_bind(74);
+        assert_eq!(
+            take.add(),
+            "mode default bindcode --no-repeat --inhibited 74 nop claude-qw take 74"
+        );
+        // Reported by the keyboard's own bind only.
+        assert_eq!(parse_command("nop claude-qw take 74"), Some(vec![]));
+        assert_eq!(
+            d.presses(),
+            BTreeSet::from([hold_bind(KBD, "74", false), take.clone()])
+        );
+        assert!(!d.releases().contains(&take), "nothing in the group pass");
+        // Other keys carry no modifier because of it.
+        let s = stray_combos(&Combo::from([HoldKey::F(8)]), &d.holds);
+        assert!(s.contains(&"54".to_owned()) && s.contains(&"37".to_owned()));
+        assert!(!s.contains(&"74".to_owned()));
+        assert_eq!(s.len(), 247 - 1);
+        // A record from single binds, as after a lost answer.
+        let mut again = Data::default();
+        d.presses().iter().for_each(|b| again.note(b));
+        assert_eq!(again.presses(), d.presses());
+        assert!(again.swallow.is_empty());
+        // Right Ctrl gives nothing away.
+        d.holds = hold_combos(&roles(&[(Role::Dictate, "left-control")]));
+        assert_eq!(d.presses().len(), 1);
+    }
+
+    #[test]
+    fn the_record_covers_pairs_with_left_keys() {
+        for name in ["left-control+right-shift", "right-control+left-shift"] {
+            let r = roles(&[(Role::Talk, name)]);
+            let d = Data {
+                devices: BTreeSet::from([KBD.to_owned()]),
+                holds: hold_combos(&r),
+                ..Data::default()
+            };
+            let known: BTreeSet<Bind> = d.watch_binds().into_iter().collect();
+            for combo in r.0.values() {
+                for c in stray_combos(combo, &d.holds) {
+                    assert!(known.contains(&stray_bind(KBD, &c)), "{name}: {c}");
+                }
+            }
+        }
     }
 }

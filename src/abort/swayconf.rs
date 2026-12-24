@@ -33,6 +33,9 @@ pub struct Finding {
     pub device: String,
     /// The conflict flags sway compares (`--release`, `--inhibited`, ...).
     pub flags: Vec<String>,
+    /// `bindsym --to-code`: bound by position, where the configured layout has the
+    /// symbol.
+    pub to_code: bool,
 }
 
 impl Finding {
@@ -173,7 +176,7 @@ fn read<'a>(text: &str, main_path: Option<&Path>, env: &'a Env, wanted: Wanted<'
     };
     let label = main_path
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<GET_CONFIG>".to_owned());
+        .unwrap_or_else(|| "config".to_owned());
     if let Some(p) = main_path
         && let Ok(c) = p.canonicalize()
     {
@@ -199,6 +202,7 @@ struct Sig {
     key: String,
     device: String,
     flags: BTreeSet<String>,
+    to_code: bool,
 }
 
 const CONFLICT_FLAGS: &[&str] = &[
@@ -558,6 +562,7 @@ impl State<'_> {
         }
         let mut device = "*".to_owned();
         let mut flags = BTreeSet::new();
+        let mut to_code = false;
         let mut rest = args[1..].iter();
         let combo = loop {
             let Some(a) = rest.next() else { return };
@@ -567,6 +572,7 @@ impl State<'_> {
                 if CONFLICT_FLAGS.contains(&a.as_str()) {
                     flags.insert(a.clone());
                 }
+                to_code |= a == "--to-code";
             } else {
                 break a;
             }
@@ -579,6 +585,7 @@ impl State<'_> {
             key: combo.to_ascii_lowercase(),
             device,
             flags,
+            to_code: to_code && !code,
         };
         // A binding with the same signature replaces the earlier one; an
         // unbind removes it.
@@ -592,6 +599,7 @@ impl State<'_> {
                 code: sig.code,
                 device: sig.device.clone(),
                 flags: sig.flags.iter().cloned().collect(),
+                to_code: sig.to_code,
             };
             self.binds.push((sig, f));
         }

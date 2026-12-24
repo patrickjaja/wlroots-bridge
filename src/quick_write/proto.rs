@@ -4,6 +4,8 @@
 //! Self-contained on purpose (serde and serde_json only, nothing from this
 //! crate), so the other bridges can copy it.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -78,7 +80,7 @@ pub struct Setup {
     /// Shown to the user, never executed from here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// `setup-run` can do it. Always false on sway and Hyprland: the steps are
+    /// `setup-run` can do it. Always false in this bridge: the steps are
     /// changes in the user's own configuration.
     pub run: bool,
 }
@@ -89,6 +91,96 @@ pub fn setup_refusal(open: &[Setup], id: &str) -> &'static str {
         "Claude cannot do this step for you. Please change your desktop configuration as described."
     } else {
         "This step is not open here. Nothing was changed."
+    }
+}
+
+/// Which keys can be hold keys here (`caps.holdKeys`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HoldKeys {
+    /// Class of keys -> `shared` (applications still get the key), `alone-taken`
+    /// (they get it as a modifier, but not its own press), `taken` (they do not
+    /// get it while Quick write is on). A class that is not there cannot be used.
+    pub classes: BTreeMap<&'static str, &'static str>,
+    /// Keys the desktop side would choose; null: the app names them all.
+    pub defaults: Option<Value>,
+    /// The desktop asks the user about each change.
+    pub confirm: bool,
+}
+
+impl HoldKeys {
+    pub fn new(classes: &[(&'static str, &'static str)]) -> Self {
+        Self {
+            classes: classes.iter().copied().collect(),
+            defaults: None,
+            confirm: false,
+        }
+    }
+}
+
+/// Why a role has no key, for programs (`detail` in the `set-keys` answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// Somebody else has the key.
+    Owned,
+    /// Its release cannot be told here.
+    NoRelease,
+    /// Not a hold key, or not on this desktop.
+    Unsupported,
+    /// Another role has it.
+    SameKey,
+    /// The keyboard layout has no such key, or more than one.
+    NotOnKeyboard,
+}
+
+impl Code {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::Owned => "owned",
+            Code::NoRelease => "no-release",
+            Code::Unsupported => "unsupported",
+            Code::SameKey => "same-key",
+            Code::NotOnKeyboard => "not-on-keyboard",
+        }
+    }
+}
+
+/// Why a role has no key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    /// In plain words.
+    pub why: String,
+    /// `None`: something that may work next time.
+    pub code: Option<Code>,
+    /// Who has the key.
+    pub owner: Option<String>,
+}
+
+impl Refused {
+    pub fn new(code: Code, why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            code: Some(code),
+            owner: None,
+        }
+    }
+
+    /// `key` is used by `whose` configuration, in `place`.
+    pub fn owned(key: &str, whose: &str, place: &str) -> Self {
+        Self {
+            why: format!("{key} is already used by your {whose} configuration ({place})"),
+            code: Some(Code::Owned),
+            owner: Some(format!("{whose}: {place}")),
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            code: None,
+            owner: None,
+        }
     }
 }
 
@@ -106,6 +198,7 @@ pub struct Caps {
     pub hud_over_fullscreen: bool,
     pub window: bool,
     pub field: bool,
+    pub hold_keys: HoldKeys,
     /// Limits that apply on this machine right now, as sentences for users.
     pub notes: Vec<String>,
     /// Steps that are open on this machine right now.
@@ -119,10 +212,16 @@ pub enum Event {
         desktop: &'static str,
         caps: Caps,
     },
-    /// What changed after `ready` without a request that answers with caps.
-    Caps(Caps),
+    /// What changed after `ready` without a request that answers with it. `keys`:
+    /// as in the answer to `set-keys`, when the hold keys are other ones now.
+    Caps {
+        caps: Caps,
+        keys: Option<Value>,
+    },
+    /// `setup`: what the user can do about it.
     Unavailable {
         reason: String,
+        setup: Vec<Setup>,
     },
     Hold {
         key: Role,
@@ -154,8 +253,17 @@ impl Event {
             Event::Ready { desktop, caps } => {
                 json!({"ev": "ready", "proto": PROTO, "desktop": desktop, "caps": caps})
             }
-            Event::Caps(caps) => json!({"ev": "caps", "caps": caps}),
-            Event::Unavailable { reason } => json!({"ev": "unavailable", "reason": reason}),
+            Event::Caps { caps, keys: None } => json!({"ev": "caps", "caps": caps}),
+            Event::Caps {
+                caps,
+                keys: Some(keys),
+            } => json!({"ev": "caps", "caps": caps, "keys": keys}),
+            Event::Unavailable { reason, setup } if setup.is_empty() => {
+                json!({"ev": "unavailable", "reason": reason})
+            }
+            Event::Unavailable { reason, setup } => {
+                json!({"ev": "unavailable", "reason": reason, "setup": setup})
+            }
             Event::Hold { key, down } => json!({"ev": "hold", "key": key.as_str(), "down": down}),
             Event::Stray => json!({"ev": "stray"}),
             Event::Swallowed { key, down } => {
@@ -227,6 +335,11 @@ pub enum Request {
         talk: String,
         card: String,
         dictate: String,
+    },
+    /// `on`: let go of every hold key and taken key, so that the app can record
+    /// a new one. Ends with `on: false`, with `set-keys`, or by itself.
+    PauseKeys {
+        on: bool,
     },
     Swallow {
         keys: Vec<String>,
@@ -325,6 +438,15 @@ mod tests {
             )
         );
         assert_eq!(ok(r#"{"id":2,"op":"swallow-off"}"#).1, Request::SwallowOff);
+        assert_eq!(
+            ok(r#"{"id":2,"op":"pause-keys","on":true}"#).1,
+            Request::PauseKeys { on: true }
+        );
+        // `keys` is for desktops that ask the user.
+        assert_eq!(
+            ok(r#"{"id":2,"op":"activate","keys":{"dictate":"f8"}}"#).1,
+            Request::Activate
+        );
         assert_eq!(ok(r#"{"op":"quit"}"#), (Value::Null, Request::Quit));
         assert_eq!(
             ok(r#"{"id":3,"op":"focus","target":"hud"}"#).1,
@@ -386,6 +508,7 @@ mod tests {
             hud_over_fullscreen: false,
             window: true,
             field: true,
+            hold_keys: HoldKeys::new(&[("right-modifier", "shared"), ("function", "taken")]),
             notes: vec!["A limit.".into()],
             setup: vec![Setup {
                 id: "a-step",
@@ -404,6 +527,7 @@ mod tests {
             json!({"ev":"ready","proto":1,"desktop":"sway","caps":{
                 "keys":"modifier","stray":true,"swallow":true,"clipboard":true,
                 "hud":"managed","hudOverFullscreen":false,"window":true,"field":true,
+                "holdKeys":{"classes":{"right-modifier":"shared","function":"taken"},"defaults":null,"confirm":false},
                 "notes":["A limit."],"setup":[{"id":"a-step","for":["keys"],"text":"Do this.","run":false}]}})
         );
         assert_eq!(

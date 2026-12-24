@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -226,6 +227,18 @@ pub(crate) fn hypr_socket() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Test only, and not in a release build: more time for the answers of a mock on
+/// a machine that has a lot to do.
+const TEST_PATIENT_ENV: &str = "WLROOTS_BRIDGE_TEST_QW_PATIENT";
+
+pub(crate) fn patient(limit: Duration) -> Duration {
+    if cfg!(debug_assertions) && std::env::var_os(TEST_PATIENT_ENV).is_some() {
+        limit.max(Duration::from_secs(20))
+    } else {
+        limit
+    }
+}
+
 /// Connect with [`IPC_TIMEOUT`]: a compositor that hangs stops accepting, and a
 /// plain connect then waits for ever once its queue is full.
 pub(crate) fn connect(path: &Path) -> std::io::Result<UnixStream> {
@@ -250,7 +263,7 @@ pub(crate) fn connect(path: &Path) -> std::io::Result<UnixStream> {
         UnixStream::from_raw_fd(fd)
     };
     // The send timeout also limits connect on Unix sockets.
-    s.set_write_timeout(Some(IPC_TIMEOUT))?;
+    s.set_write_timeout(Some(patient(IPC_TIMEOUT)))?;
     let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
     // SAFETY: `addr` is a NUL-terminated Unix address of `len` bytes.
     let r = unsafe {
@@ -263,7 +276,7 @@ pub(crate) fn connect(path: &Path) -> std::io::Result<UnixStream> {
     if r != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    s.set_read_timeout(Some(IPC_TIMEOUT))?;
+    s.set_read_timeout(Some(patient(IPC_TIMEOUT)))?;
     Ok(s)
 }
 
@@ -327,6 +340,23 @@ pub(crate) fn with_deadline<T: Send + 'static>(
         let _ = tx.send(f());
     });
     rx.recv_timeout(limit).ok().flatten()
+}
+
+/// [`with_deadline`], but not while an earlier call with the same `busy` still
+/// hangs: something that never answers costs one thread, not one per try.
+pub(crate) fn with_deadline_once<T: Send + 'static>(
+    busy: &'static AtomicBool,
+    limit: Duration,
+    f: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    if busy.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    with_deadline(limit, move || {
+        let v = f();
+        busy.store(false, Ordering::SeqCst);
+        v
+    })
 }
 
 fn ipc_snapshot(limit: Duration) -> Option<(IpcKind, Vec<IpcWindow>)> {
@@ -699,6 +729,23 @@ mod tests {
         assert!(got.is_none());
         assert!(start.elapsed() < Duration::from_millis(1000));
         let _ = t.join();
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_not_made_twice() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let limit = Duration::from_millis(50);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let hangs = move || rx.recv().ok().map(|()| 1);
+        assert_eq!(with_deadline_once(&BUSY, limit, hangs), None);
+        let again = || with_deadline_once(&BUSY, Duration::from_secs(5), || Some(2));
+        assert_eq!(again(), None, "the first one still runs");
+        tx.send(()).unwrap();
+        let free = || !BUSY.load(Ordering::SeqCst);
+        while !free() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(again(), Some(2));
     }
 
     #[test]

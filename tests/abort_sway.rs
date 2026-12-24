@@ -1,5 +1,5 @@
-//! `abort-watch` against REAL sway compositors (skipped when `sway` is not
-//! installed). Private instances only: own XDG_RUNTIME_DIR, headless.
+//! `abort-watch` against REAL sway compositors (ignored unless asked for:
+//! `-- --ignored`). Private instances only: own XDG_RUNTIME_DIR, headless.
 //!
 //! Headless sway has no physical keyboard, so the tests nest a second sway
 //! (wayland backend) inside the headless one. The inner sway gets a real,
@@ -37,17 +37,10 @@ fn have_sway() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Without sway the tests are skipped, unless `WLROOTS_BRIDGE_REQUIRE_SWAY=1`
-/// (CI): then a missing sway fails them instead of passing vacuously.
+/// The tests are ignored unless asked for, and then sway has to be there.
 macro_rules! require_sway {
     () => {
-        if !have_sway() {
-            if std::env::var("WLROOTS_BRIDGE_REQUIRE_SWAY").is_ok_and(|v| v == "1") {
-                panic!("sway is required (WLROOTS_BRIDGE_REQUIRE_SWAY=1) but not installed");
-            }
-            eprintln!("sway not installed: skipping");
-            return;
-        }
+        assert!(have_sway(), "sway is not installed");
     };
 }
 
@@ -264,6 +257,30 @@ impl Pair {
         self.outer.key("escape");
     }
 
+    /// Press Escape until `seen` has something. The inner keyboard comes and goes
+    /// with the bridge's virtual one in the outer sway: on a busy machine the
+    /// inner sway can still be setting it up when the key is over, and then
+    /// nobody gets the key.
+    fn escape_until<T>(&self, mut seen: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..5 {
+            self.physical_escape();
+            if let Some(v) = seen() {
+                return v;
+            }
+        }
+        panic!("no press of Escape did anything");
+    }
+
+    fn escape_aborts(&self, w: &Watcher) {
+        let got = self.escape_until(|| w.next(Duration::from_secs(2)));
+        assert_eq!(got, json!({"event":"abort"}), "{}", w.stderr_text());
+    }
+
+    fn escape_runs(&self, runs: &mpsc::Receiver<String>, want: &str) {
+        let got = self.escape_until(|| runs.recv_timeout(Duration::from_secs(2)).ok());
+        assert_eq!(got, want);
+    }
+
     /// Make the inner keyboard appear (it exists only while the outer seat
     /// has a keyboard) and wait until a holder bound it (any holder: the
     /// first to take the lock binds, the shared record shows it).
@@ -340,6 +357,7 @@ fn holder_files(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn physical_escape_aborts_synthetic_does_not_and_eof_cleans_up() {
     require_sway!();
     let p = Pair::start("");
@@ -353,8 +371,7 @@ fn physical_escape_aborts_synthetic_does_not_and_eof_cleans_up() {
     assert_eq!(ids.len(), 1, "{ids:?}");
     assert!(!ids[0].contains("virtual"), "{ids:?}");
 
-    p.physical_escape();
-    assert_eq!(w.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&w);
 
     // The model's Escape (virtual keyboard) never aborts.
     let user = p.inner.bindings();
@@ -366,8 +383,7 @@ fn physical_escape_aborts_synthetic_does_not_and_eof_cleans_up() {
         "no binding ran for the virtual keyboard"
     );
 
-    p.physical_escape();
-    assert_eq!(w.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&w);
 
     w.close_stdin();
     assert_eq!(w.wait(T).code(), Some(0));
@@ -377,6 +393,7 @@ fn physical_escape_aborts_synthetic_does_not_and_eof_cleans_up() {
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn sigterm_cleans_up() {
     require_sway!();
     let p = Pair::start("");
@@ -390,6 +407,7 @@ fn sigterm_cleans_up() {
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn refuses_when_user_binds_escape_and_keeps_it() {
     require_sway!();
     let p = Pair::start("bindsym Escape nop user-esc");
@@ -403,12 +421,12 @@ fn refuses_when_user_binds_escape_and_keeps_it() {
     // The user's binding still runs for a physical Escape.
     let runs = p.inner.bindings();
     p.outer.plug();
-    p.physical_escape();
-    assert_eq!(runs.recv_timeout(T).unwrap(), "nop user-esc");
+    p.escape_runs(&runs, "nop user-esc");
     assert!(holder_files(&p.inner.holder_dir()).is_empty());
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn two_holders_one_bind_last_unbinds() {
     require_sway!();
     let p = Pair::start("");
@@ -420,16 +438,14 @@ fn two_holders_one_bind_last_unbinds() {
     p.plug_keyboard(&a);
 
     // One Escape reaches every armed holder.
-    p.physical_escape();
-    assert_eq!(a.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&a);
     assert_eq!(b.expect(T), json!({"event":"abort"}));
 
     // First one out leaves the bind for the other.
     a.signal("TERM");
     assert_eq!(a.wait(T).code(), Some(0));
     std::thread::sleep(Duration::from_millis(1100)); // debounce window
-    p.physical_escape();
-    assert_eq!(b.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&b);
 
     // Last one out removes it.
     b.close_stdin();
@@ -438,6 +454,7 @@ fn two_holders_one_bind_last_unbinds() {
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn sigkilled_holder_is_cleared_by_the_next_first_holder() {
     require_sway!();
     let p = Pair::start("");
@@ -449,26 +466,25 @@ fn sigkilled_holder_is_cleared_by_the_next_first_holder() {
 
     // The crashed holder's bind is still live.
     let runs = p.inner.bindings();
-    p.physical_escape();
-    assert_eq!(runs.recv_timeout(T).unwrap(), "nop claude-cu-abort");
+    p.escape_runs(&runs, "nop claude-cu-abort");
 
     let mut b = p.inner.watcher();
     b.expect_ready();
-    assert!(
+    // stdout and stderr are read by two threads.
+    let told = || {
         b.stderr_text()
-            .contains("clearing binds left by a crashed holder"),
-        "{}",
-        b.stderr_text()
-    );
+            .contains("clearing binds left by a crashed holder")
+    };
+    assert!(wait_for(T, told), "{}", b.stderr_text());
     p.plug_keyboard(&b);
-    p.physical_escape();
-    assert_eq!(b.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&b);
     b.close_stdin();
     assert_eq!(b.wait(T).code(), Some(0));
     assert!(!p.ours_fires());
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn reload_rebinds_and_a_new_user_binding_stops_the_watcher() {
     require_sway!();
     let p = Pair::start("");
@@ -480,8 +496,7 @@ fn reload_rebinds_and_a_new_user_binding_stops_the_watcher() {
     assert!(wait_for(T, || w
         .stderr_text()
         .contains("re-bound after sway reload")));
-    p.physical_escape();
-    assert_eq!(w.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&w);
 
     // The user adds an Escape binding and reloads: we step aside.
     let mut cfg = std::fs::read_to_string(p.inner.cfg()).unwrap();
@@ -495,6 +510,7 @@ fn reload_rebinds_and_a_new_user_binding_stops_the_watcher() {
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn binds_into_default_mode_while_the_user_is_in_another_mode() {
     require_sway!();
     let p = Pair::start("mode \"resize\" {\n  bindsym Escape mode default\n}");
@@ -509,8 +525,7 @@ fn binds_into_default_mode_while_the_user_is_in_another_mode() {
     // evaluates the same press in `default`, where our bind runs too; that
     // run follows a mode change and is dropped (no abort).
     let runs = p.inner.bindings();
-    p.physical_escape();
-    assert_eq!(runs.recv_timeout(T).unwrap(), "mode default");
+    p.escape_runs(&runs, "mode default");
     assert_eq!(ipc(&p.inner.sock(), 12, "")["name"], "default");
     assert_eq!(
         w.quiet_for(Duration::from_millis(1200)),
@@ -519,8 +534,7 @@ fn binds_into_default_mode_while_the_user_is_in_another_mode() {
     );
 
     // In the default mode, Escape aborts.
-    p.physical_escape();
-    assert_eq!(w.expect(T), json!({"event":"abort"}));
+    p.escape_aborts(&w);
     w.close_stdin();
     assert_eq!(w.wait(T).code(), Some(0));
 }
@@ -530,6 +544,7 @@ fn binds_into_default_mode_while_the_user_is_in_another_mode() {
 /// R1: a user binding with OUR signature (device + `--inhibited` + Escape)
 /// added by a reload must survive our cleanup.
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn reload_with_a_same_signature_user_binding_keeps_it() {
     require_sway!();
     let p = Pair::start("");
@@ -549,6 +564,7 @@ fn reload_with_a_same_signature_user_binding_keeps_it() {
 /// R1: stale-bind cleanup at the next arm must not remove a same-signature
 /// user binding either.
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn stale_cleanup_skips_a_same_signature_user_binding() {
     require_sway!();
     let p = Pair::start("");
@@ -572,6 +588,7 @@ fn stale_cleanup_skips_a_same_signature_user_binding() {
 /// R2: two sway instances of one user (one runtime dir) keep separate
 /// holder sets.
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn two_sway_instances_do_not_share_holders() {
     require_sway!();
     let p = Pair::start("");
@@ -602,6 +619,7 @@ fn two_sway_instances_do_not_share_holders() {
 
 /// R3: `abort-watch` with stdin already at EOF heals a crashed holder's bind.
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn heal_with_closed_stdin_clears_a_crashed_holders_bind() {
     require_sway!();
     let p = Pair::start("");
@@ -643,6 +661,7 @@ fn heal_with_closed_stdin_clears_a_crashed_holders_bind() {
 }
 
 #[test]
+#[ignore = "needs sway: cargo test --test abort_sway -- --ignored"]
 fn doctor_reports_sway_abort_watch() {
     require_sway!();
     let s = Sway::start(
@@ -688,14 +707,11 @@ fn doctor_reports_sway_abort_watch() {
 
 /// Run bridge input commands against xkbcommon's own Wayland test client in
 /// a private headless sway; returns each key-down as (xkb keycode, keysym,
-/// unicode). `None` when the client is not installed. The client exits on
+/// unicode). The client exits on
 /// Escape (flushing its output), so Escape is sent last.
-fn keys_seen(cmds: &[&[&str]]) -> Option<Vec<(u32, String, String)>> {
+fn keys_seen(cmds: &[&[&str]]) -> Vec<(u32, String, String)> {
     let client = Path::new("/usr/lib/xkbcommon/xkbcli-interactive-wayland");
-    if !client.exists() {
-        eprintln!("xkbcli-interactive-wayland not installed: skipping");
-        return None;
-    }
+    assert!(client.exists(), "{} is not there", client.display());
     let s = Sway::start(
         TempDir::new("k"),
         "headless",
@@ -732,15 +748,13 @@ fn keys_seen(cmds: &[&[&str]]) -> Option<Vec<(u32, String, String)>> {
         let rest = l.split(tag).nth(1).unwrap_or("");
         rest.split(']').next().unwrap_or("").trim().to_owned()
     };
-    Some(
-        text.lines()
-            .filter(|l| l.contains("key down"))
-            .map(|l| {
-                let kc = field(l, "[ K").parse().unwrap();
-                (kc, field(l, "keysyms ["), field(l, "unicode ["))
-            })
-            .collect(),
-    )
+    text.lines()
+        .filter(|l| l.contains("key down"))
+        .map(|l| {
+            let kc = field(l, "[ K").parse().unwrap();
+            (kc, field(l, "keysyms ["), field(l, "unicode ["))
+        })
+        .collect()
 }
 
 /// Keys the bridge injects sit at their US evdev positions (Escape on
@@ -748,14 +762,13 @@ fn keys_seen(cmds: &[&[&str]]) -> Option<Vec<(u32, String, String)>> {
 /// requested keysyms. Hyprland matches a virtual keyboard's key by its code
 /// in the user's layout, so a wrong code fires the wrong binds there.
 #[test]
+#[ignore = "needs sway and xkbcli of libxkbcommon 1.8 or newer: cargo test --test abort_sway -- --ignored"]
 fn injected_keys_sit_at_standard_codes() {
     require_sway!();
-    let Some(got) = keys_seen(&[
+    let got = keys_seen(&[
         &["key-sequence", "--keys", "ctrl+a"],
         &["type", "--text", "Hi!é好"],
-    ]) else {
-        return;
-    };
+    ]);
     let got: Vec<(u32, &str)> = got.iter().map(|(k, s, _)| (*k, s.as_str())).collect();
     let want: Vec<(u32, &str)> = vec![
         (37, "Control_L"), // evdev 29
@@ -777,9 +790,10 @@ fn injected_keys_sit_at_standard_codes() {
 /// (it used to be the unshifted one: `shift+a` gave `a`), while `type` and
 /// Shift-less keys still deliver exactly the requested glyph.
 #[test]
+#[ignore = "needs sway and xkbcli of libxkbcommon 1.8 or newer: cargo test --test abort_sway -- --ignored"]
 fn shift_combos_deliver_shifted_symbols() {
     require_sway!();
-    let Some(got) = keys_seen(&[
+    let got = keys_seen(&[
         &["key-sequence", "--keys", "shift+a"],
         &["key-sequence", "--keys", "shift+1"],
         &["key-sequence", "--keys", "ctrl+shift+a"],
@@ -797,9 +811,7 @@ fn shift_combos_deliver_shifted_symbols() {
         &["key-sequence", "--keys", "a"],
         &["key-sequence", "--keys", "A"],
         &["type", "--text", "aB!é好~"],
-    ]) else {
-        return;
-    };
+    ]);
     // Drop the modifier presses; keep (keysym, unicode) of the keys.
     let keys: Vec<(&str, &str)> = got
         .iter()

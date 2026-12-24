@@ -1,12 +1,12 @@
-//! `type` against a REAL headless sway with a German layout (skipped when
-//! `sway` is not installed, unless `WLROOTS_BRIDGE_REQUIRE_SWAY=1`). Private
+//! `type` against a REAL headless sway with a German layout (ignored
+//! unless asked for: `-- --ignored`). Private
 //! instance only: own short XDG_RUNTIME_DIR, `WLR_BACKENDS=headless`, no input
 //! devices, pixman renderer.
 //!
 //! Two sinks:
 //!
 //! - `foot` running `cat` on a raw tty: the exact text that arrived, across
-//!   keymap pages (needs `foot`; required with `WLROOTS_BRIDGE_REQUIRE_SWAY=1`).
+//!   keymap pages (needs `foot`).
 //! - a minimal Wayland client in this file that records the key codes it gets.
 //!   Chromium (so every Electron app) decides from the code alone whether a key
 //!   is a character key: a character on a code it has no name for never
@@ -43,22 +43,9 @@ fn have(cmd: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn required() -> bool {
-    std::env::var("WLROOTS_BRIDGE_REQUIRE_SWAY").is_ok_and(|v| v == "1")
-}
-
 macro_rules! require {
     ($cmd:expr) => {
-        if !have($cmd) {
-            if required() {
-                panic!(
-                    "{} is required (WLROOTS_BRIDGE_REQUIRE_SWAY=1) but not installed",
-                    $cmd
-                );
-            }
-            eprintln!("{} not installed: skipping", $cmd);
-            return;
-        }
+        assert!(have($cmd), "{} is not installed", $cmd);
     };
 }
 
@@ -69,13 +56,18 @@ struct Sway {
 
 impl Sway {
     fn start(layout: &str) -> Self {
+        Self::start_with(layout, "")
+    }
+
+    /// `more`: lines of the configuration.
+    fn start_with(layout: &str, more: &str) -> Self {
         let rt = TempDir::new("ty");
         let cfg = rt.path().join("sway.cfg");
         std::fs::write(
             &cfg,
             format!(
                 "xwayland disable\noutput HEADLESS-1 resolution 1280x800 position 0 0\n\
-                 default_border none\nfocus_follows_mouse no\ninput * xkb_layout {layout}\n"
+                 default_border none\nfocus_follows_mouse no\ninput * xkb_layout {layout}\n{more}\n"
             ),
         )
         .unwrap();
@@ -182,6 +174,7 @@ fn type_into_foot(sway: &Sway, text: &str, delay_ms: u32) -> String {
 }
 
 #[test]
+#[ignore = "needs sway and foot: cargo test --test type_sway -- --ignored"]
 fn type_arrives_intact_in_foot_with_german_layout() {
     require!("sway");
     require!("foot");
@@ -189,6 +182,63 @@ fn type_arrives_intact_in_foot_with_german_layout() {
     for delay in [12, 0] {
         let got = type_into_foot(&sway, TORTURE, delay);
         assert_eq!(got, TORTURE, "delay {delay} ms");
+    }
+}
+
+/// sway has no keymap to tell while no keyboard has reached an application: here
+/// there is none at all, elsewhere the last one was a virtual keyboard that has
+/// gone. A new `quick-write` pastes all the same, unless a bind of the user goes
+/// by the position of the key.
+#[test]
+#[ignore = "needs sway and foot: cargo test --test type_sway -- --ignored"]
+fn quick_write_pastes_without_a_keymap() {
+    require!("sway");
+    require!("foot");
+    for (more, works) in [
+        ("bindsym Ctrl+k exec true", true),
+        ("bindcode Ctrl+55 exec true", false),
+    ] {
+        let sway = Sway::start_with("de", more);
+        let out = sway.rt.path().join("foot.out");
+        sway.swaymsg(&[&format!(
+            "exec foot -c /dev/null -a typesink sh -c \"stty raw -echo; exec cat > {}\"",
+            out.display()
+        )]);
+        let up = wait_for(T, || sway.tree().contains("\"typesink\"") && out.exists());
+        assert!(up, "foot did not start: {}", sway.log());
+        std::thread::sleep(Duration::from_millis(300));
+        let me = std::process::id().to_string();
+        let mut w = common::Watcher::spawn_args(
+            &["quick-write", "--own-pid", &me, "--hud-title", "T"],
+            &[
+                ("XDG_RUNTIME_DIR", &sway.rt.path().display().to_string()),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("SWAYSOCK", &sway.sock().display().to_string()),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
+            ],
+        );
+        let mut ask = |id: u32, fields: &str| {
+            w.send(&format!("{{\"id\":{id},{fields}}}"));
+            let end = std::time::Instant::now() + T;
+            while std::time::Instant::now() < end {
+                let v = w.expect(T);
+                if v["id"] == id {
+                    return v["result"].clone();
+                }
+            }
+            panic!("no answer to {fields}: {}", w.stderr_text());
+        };
+        ask(1, r#""op":"activate""#);
+        let hwnd = ask(2, r#""op":"probe""#)["hwnd"].clone();
+        let r = ask(3, &format!(r#""op":"paste","hwnd":{hwnd}"#));
+        assert_eq!(r["pasted"], works, "{more}: {r}");
+        // What a terminal makes of Ctrl+V.
+        let typed = || std::fs::read(&out).is_ok_and(|b| b == [0x16]);
+        if works {
+            assert!(wait_for(T, typed), "{more}");
+        } else {
+            assert_eq!(r["reason"], "the keyboard layout could not be read");
+        }
     }
 }
 
@@ -344,6 +394,7 @@ fn character_key(kc: u32) -> bool {
 }
 
 #[test]
+#[ignore = "needs sway and foot: cargo test --test type_sway -- --ignored"]
 fn type_sends_only_character_key_codes() {
     require!("sway");
     let sway = Sway::start("de");

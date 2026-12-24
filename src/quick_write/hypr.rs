@@ -13,6 +13,13 @@
 //! after another key. All four edges of a two-key hold arrive, so the pair is
 //! derived here. The release binds also run on a locked session.
 //!
+//! A hold key that is no modifier (F8) would act in the application at every
+//! press, so its press bind consumes. Two things follow. It must not fire for
+//! Alt+F8, so it has no `ignore_mods` and carries the empty mask instead of ours;
+//! a user's bind with the same mask and key means that the role is refused. And
+//! it is `auto_consuming`: 0.57 also withholds every *other* key from the
+//! application while the key of a plain consuming bind is down.
+//!
 //! **Other keys.** One disabled bind per key code and mouse button; the press
 //! and release handlers switch them on and off inside the compositor, so there
 //! is no round trip and no gap.
@@ -27,7 +34,8 @@
 //! (a second process leaves out one lock-like modifier, see [`tag_mask`]).
 //! Swallow binds need their real modifiers, so they are told apart by an odd
 //! spelling of the key name (`eSCAPE`), which Hyprland resolves like the usual
-//! one. An object that has already expired is never touched: on 0.55 / 0.56
+//! one. For the press bind of F8 there is neither: see [`lua_drop_press`], and
+//! [`conf::unbind`] for an `hyprland.conf`. An object that has already expired is never touched: on 0.55 / 0.56
 //! `remove()` on it crashes the compositor.
 //!
 //! **HUD.** Two window rules for the HUD's class and title. Hyprland cannot
@@ -52,9 +60,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::backend::{Backend, HudMatch, KeyReport, Raw, RawSink, Refresh, Win, Windows};
-use super::hold::{Combo, KeyEvent, MAX_HOLD, RightKey, Roles};
+use super::hold::{Combo, HoldKey, KeyEvent, MAX_HOLD, Modifier, Roles};
 use super::hypr_conf::{self as conf, Part};
-use super::proto::{Caps, SwallowKey};
+use super::proto::{Caps, HoldKeys, Refused, SwallowKey};
 use super::records::{self, Records};
 use super::sway::canonical_key;
 use crate::abort::hypr::cmd::{EXPIRED, is_ok, lua_str};
@@ -65,6 +73,9 @@ use crate::output::Rect;
 const TABLE: &str = "__claude_qw";
 /// Prefix of our event names and bind descriptions.
 const MARKER: &str = "claude-qw-";
+/// Description of a press bind that takes its key (Lua): it can outlive the
+/// process, see [`lua_drop_press`].
+const PRESS_NAME: &str = "claude-qw-key";
 /// A key code no keyboard sends (evdev has no key 0).
 const NO_KEY: u8 = 8;
 /// Layer surfaces of programs that take the keyboard while they are shown.
@@ -95,8 +106,16 @@ pub fn tag_bits(slot: usize) -> u32 {
     255 & !LEFT_OUT[slot % SLOTS]
 }
 
+/// Like [`tag_bits`], for a second bind of the same key code.
+pub fn other_bits(slot: usize) -> u32 {
+    tag_bits(slot) & !1
+}
+
 pub fn tag_mask(slot: usize) -> String {
-    let bits = tag_bits(slot);
+    mask_text(tag_bits(slot))
+}
+
+fn mask_text(bits: u32) -> String {
     MODS.iter()
         .enumerate()
         .filter(|(i, _)| bits >> i & 1 == 1)
@@ -183,8 +202,35 @@ fn lua_drop() -> String {
 fn lua_remove_process(pid: u32) -> String {
     let id = lua_str(&pid.to_string());
     format!(
-        "eval {}local G = {TABLE}\nif G and G.p[{id}] then local P = G.p[{id}]; drop_binds(P.hold); drop_binds(P.stray); drop_binds(P.down); drop_binds(P.up); drop_binds(P.held); G.p[{id}] = nil end",
-        lua_drop()
+        "eval local G = {TABLE}\nif G and G.p[{id}] then local P = G.p[{id}]\n{}{}drop_press(); drop_binds(P.hold); drop_binds(P.stray); drop_binds(P.down); drop_binds(P.up); drop_binds(P.held); G.p[{id}] = nil end",
+        lua_drop(),
+        lua_drop_press(),
+    )
+}
+
+/// `drop_press()`: give back the keys of `P.press`. 0.56 forgets the code of a
+/// `code:` bind, and `remove()` erases every such bind with the same modifiers,
+/// here none: another process's and the user's own. So there these binds are only
+/// switched off, and `G.spare` keeps them for whoever wants the key next.
+fn lua_drop_press() -> String {
+    format!(
+        "G.spare = G.spare or {{}}
+local function drop_press() local keep = tostring(hl.version and hl.version()):find(\"^v?0%.56\") ~= nil
+for _, e in pairs(P.press or {{}}) do e.run = nil
+if not keep then drop_binds({{e.bind}}) elseif tostring(e.bind) ~= {} then e.bind:set_enabled(false); G.spare[#G.spare + 1] = e end end
+P.press = {{}} end
+",
+        lua_str(EXPIRED)
+    )
+}
+
+/// Remove the hold binds and the binds for the other keys of this process.
+fn lua_no_holds(n: &Names) -> String {
+    format!(
+        "eval {}{}{}drop_press(); drop_binds(P.hold); drop_binds(P.stray); P.hold = {{}}; P.stray = {{}}",
+        lua_drop(),
+        n.table(),
+        lua_drop_press(),
     )
 }
 
@@ -201,32 +247,53 @@ fn lua_devices(devices: Option<&BTreeSet<String>>) -> String {
 
 /// Bind `keys` as hold keys and every other key and mouse button as stray,
 /// replacing what this process had.
-fn lua_hold(n: &Names, keys: &BTreeSet<RightKey>, devices: Option<&BTreeSet<String>>) -> String {
+fn lua_hold(n: &Names, keys: &BTreeSet<HoldKey>, devices: Option<&BTreeSet<String>>) -> String {
     let marker = n.marker();
     let desc = lua_str(&marker);
     let dev = lua_devices(devices);
     let mask = tag_mask(n.slot);
-    let common = format!(
-        "non_consuming = true, dont_inhibit = true, ignore_mods = true, transparent = true, submap_universal = true, description = {desc}"
-    );
-    let codes: Vec<String> = keys.iter().map(|k| k.code().to_string()).collect();
+    let shared_flags = "dont_inhibit = true, transparent = true, submap_universal = true";
+    let base = format!("{shared_flags}, description = {desc}");
+    let press_base = format!("{shared_flags}, description = {}", lua_str(PRESS_NAME));
+    let common = format!("non_consuming = true, ignore_mods = true, {base}");
+    let codes = |taken: bool| -> String {
+        let all = keys.iter().filter(|k| k.is_modifier() != taken);
+        let all: Vec<String> = all.map(|k| k.code().to_string()).collect();
+        all.join(", ")
+    };
     format!(
-        "eval {drop}{table}drop_binds(P.hold); drop_binds(P.stray); P.hold = {{}}; P.stray = {{}}
-local function stray(on) P.on = on; for _, b in ipairs(P.stray) do if tostring(b) ~= {expired} then b:set_enabled(on) end end
+        "eval {drop}{table}{drop_press}drop_press(); drop_binds(P.hold); drop_binds(P.stray); P.hold = {{}}; P.stray = {{}}; P.other = {{}}
+local function stray(on, me) P.on = on; for _, b in ipairs(P.stray) do if tostring(b) ~= {expired} then b:set_enabled(on) end end
+for c, b in pairs(P.other) do if tostring(b) ~= {expired} then b:set_enabled(on and c ~= me) end end
 for i, b in ipairs(P.held or {{}}) do if tostring(b) ~= {expired} then b:set_enabled(on and (P.want or {{}})[i] == true) end end end
 local mine = {{}}
-for _, c in ipairs({{{codes}}}) do mine[c] = true
+local function up(c) P.hold[#P.hold + 1] = hl.bind({mask} .. \"code:\" .. c, function() hl.dispatch(hl.dsp.event({ev_up} .. c)); stray(false) end, {{release = true, locked = true, {common}{dev}}}) end
+for _, c in ipairs({{{shared}}}) do mine[c] = true
 P.hold[#P.hold + 1] = hl.bind({mask} .. \"code:\" .. c, function() hl.dispatch(hl.dsp.event({ev_down} .. c)); stray(true) end, {{{common}{dev}}})
-P.hold[#P.hold + 1] = hl.bind({mask} .. \"code:\" .. c, function() hl.dispatch(hl.dsp.event({ev_up} .. c)); stray(false) end, {{release = true, locked = true, {common}{dev}}}) end
+up(c) end
+local function press(c) local e; local on = c .. {on}
+for i, s in ipairs(G.spare) do if s.on == on and tostring(s.bind) ~= {expired} then e = table.remove(G.spare, i); break end end
+if not e then e = {{on = on}}; e.bind = hl.bind(\"code:\" .. c, function() if e.run then e.run() end end, {{auto_consuming = true, {press_base}{dev}}}) end
+e.run = function() hl.dispatch(hl.dsp.event({ev_down} .. c)); stray(true, c) end; e.bind:set_enabled(true); P.press[c] = e end
+for _, c in ipairs({{{taken}}}) do mine[c] = true
+press(c)
+up(c)
+P.other[c] = hl.bind({other} .. \"code:\" .. c, hl.dsp.event({ev_stray}), {{{common}{dev}}})
+P.hold[#P.hold + 1] = P.other[c] end
 P.hold[#P.hold + 1] = hl.bind({mask} .. \"code:{NO_KEY}\", hl.dsp.event({ev_none}), {{{common}{dev}}})
 for c = 9, 255 do if not mine[c] then P.stray[#P.stray + 1] = hl.bind({mask} .. \"code:\" .. c, hl.dsp.event({ev_stray}), {{{common}{dev}}}) end end
 for m = 272, 276 do P.stray[#P.stray + 1] = hl.bind({mask} .. \"mouse:\" .. m, hl.dsp.event({ev_stray}), {{{common}}}) end
 stray(false)",
         drop = lua_drop(),
+        drop_press = lua_drop_press(),
+        on = lua_str(&dev),
+        press_base = press_base,
         table = n.table(),
         expired = lua_str(EXPIRED),
-        codes = codes.join(", "),
+        shared = codes(false),
+        taken = codes(true),
         mask = lua_str(&mask),
+        other = lua_str(&mask_text(other_bits(n.slot))),
         ev_down = lua_str(&format!("{marker} down ")),
         ev_up = lua_str(&format!("{marker} up ")),
         ev_none = lua_str(&format!("{marker} none")),
@@ -374,7 +441,10 @@ if w and n and n.address ~= w.address then hl.dispatch(hl.dsp.focus({window = \"
 /// two-key hold and the key behind a swallowed release come from that.
 #[derive(Debug, Default)]
 struct Reader {
-    down: Vec<RightKey>,
+    /// The keys that are bound. A press bind can outlive that (see
+    /// [`conf::unbind`]), and its release bind does not.
+    bound: BTreeSet<HoldKey>,
+    down: Vec<HoldKey>,
     /// When the last of them went down.
     since: Option<Instant>,
     taken: HashMap<&'static str, SwallowKey>,
@@ -426,7 +496,10 @@ impl Reader {
         let (kind, arg) = rest.split_once(' ')?;
         match kind {
             "down" => {
-                let key = RightKey::from_code(arg.parse().ok()?)?;
+                let key = HoldKey::from_code(arg.parse().ok()?)?;
+                if !self.bound.contains(&key) {
+                    return None;
+                }
                 if self.is_held() && self.down.contains(&key) {
                     // It cannot go down twice: a key without a symbol, which
                     // 0.56 with Lua takes for every hold key.
@@ -438,7 +511,7 @@ impl Reader {
                 Some(Raw::Key(KeyEvent::Press { key, with }))
             }
             "up" => {
-                let key = RightKey::from_code(arg.parse().ok()?)?;
+                let key = HoldKey::from_code(arg.parse().ok()?)?;
                 self.down.retain(|k| *k != key);
                 Some(Raw::Key(KeyEvent::Release))
             }
@@ -455,7 +528,7 @@ impl Reader {
                 if self.taken.contains_key(name) {
                     return None;
                 }
-                let ctrl = self.down == [RightKey::Control];
+                let ctrl = matches!(self.down[..], [k] if k.modifier() == Some(Modifier::Control));
                 let key = SWALLOW_KEYS
                     .into_iter()
                     .filter(|k| swallow_key(*k).0 == name)
@@ -759,14 +832,30 @@ fn listed(sock: &Path) -> Result<Vec<UserBind>> {
     }
 }
 
-/// Remove every bind of process `pid`.
-fn remove_process(sock: &Path, is_conf: bool, pid: u32) -> Result<()> {
+/// The other running processes, whose keys are to stay.
+fn others_of(all: Vec<records::Entry<Data>>, pid: u32) -> Vec<conf::Other> {
+    all.into_iter()
+        .filter(|e| e.alive && e.pid != pid)
+        .map(|e| conf::Other {
+            names: Names {
+                pid: e.pid,
+                slot: e.data.slot,
+            },
+            devices: (!e.data.every_keyboard).then_some(e.data.devices),
+        })
+        .collect()
+}
+
+/// Remove every bind of process `pid`. Call with the lock of `records` held.
+fn remove_process(sock: &Path, is_conf: bool, records: &Records, pid: u32) -> Result<()> {
     if !is_conf {
         return send(sock, &lua_remove_process(pid));
     }
     let marker = Names { pid, slot: 0 }.marker();
-    send_all(sock, &conf::unbind(&listed(sock)?, &marker, Part::All))?;
-    if listed(sock)?.iter().any(|b| b.description == marker) {
+    let others = others_of(records.all(), pid);
+    let binds = listed(sock)?;
+    send_all(sock, &conf::unbind(&binds, &marker, Part::All, &others))?;
+    if !conf::unbind(&listed(sock)?, &marker, Part::All, &[]).is_empty() {
         bail!("Hyprland still has keys of Quick write");
     }
     Ok(())
@@ -800,6 +889,26 @@ pub struct UserBind {
     submap: String,
     pub key: String,
     pub description: String,
+}
+
+impl UserBind {
+    pub fn is_ours(&self) -> bool {
+        self.description.starts_with(MARKER)
+    }
+
+    /// What users call it.
+    fn shown(&self) -> String {
+        let what = if self.description.is_empty() {
+            self.key.clone()
+        } else {
+            format!("\"{}\"", self.description)
+        };
+        if self.submap.is_empty() {
+            what
+        } else {
+            format!("{what} in the submap \"{}\"", self.submap)
+        }
+    }
 }
 
 pub fn parse_binds(text: &str) -> Vec<UserBind> {
@@ -848,28 +957,48 @@ pub fn parse_binds(text: &str) -> Vec<UserBind> {
 fn check_holds(
     binds: &[UserBind],
     n: &Names,
-    keys: &BTreeSet<RightKey>,
+    keys: &BTreeSet<HoldKey>,
     is_conf: bool,
     scoped: bool,
 ) -> Result<()> {
     let marker = n.marker();
-    let mut want: Vec<(String, bool)> = keys
+    // Code, release, and whether applications do not get it.
+    let mut want: Vec<(String, bool, bool)> = keys
         .iter()
-        .flat_map(|k| [false, true].map(|up| (format!("code:{}", k.code()), up)))
+        .flat_map(|k| {
+            [false, true].map(|up| (format!("code:{}", k.code()), up, !up && !k.is_modifier()))
+        })
         .collect();
     if !is_conf {
-        want.push((format!("code:{NO_KEY}"), false));
+        want.push((format!("code:{NO_KEY}"), false, false));
     }
-    for (key, release) in want {
+    for (key, release, taken) in want {
+        let name = if taken && !is_conf {
+            PRESS_NAME
+        } else {
+            &marker
+        };
         let hits: Vec<&UserBind> = binds
             .iter()
-            .filter(|b| b.description == marker && b.key == key && b.release == release)
+            .filter(|b| b.description == name && b.key == key && b.release == release)
+            .filter(|b| b.mask != other_bits(n.slot))
             .collect();
-        let [b] = hits[..] else {
-            bail!("Hyprland accepted the key bindings but does not list them");
+        // Several processes can have a press bind of that name, all alike.
+        let b = match hits[..] {
+            [b] => b,
+            [b, ..] if name == PRESS_NAME => b,
+            _ => bail!("Hyprland accepted the key bindings but does not list them"),
         };
         let named = b.flags.iter().any(|f| f.len() > 1);
-        let mut flags = if named {
+        let mut flags = if taken {
+            let named_ones = [
+                "auto_consuming",
+                "transparent",
+                "submap_universal",
+                "dont_inhibit",
+            ];
+            named_ones[..if named { 4 } else { 0 }].to_vec()
+        } else if named {
             vec![
                 "non_consuming",
                 "ignore_mods",
@@ -890,7 +1019,10 @@ fn check_holds(
                 ["l", "r"]
             });
         }
-        if b.mask != tag_bits(n.slot) || flags.iter().any(|f| !b.flags.contains(*f)) {
+        let mask = if taken { 0 } else { tag_bits(n.slot) };
+        let shared = ["n", "non_consuming", "ignore_mods"];
+        let wrong = taken && shared.iter().any(|f| b.flags.contains(*f));
+        if wrong || b.mask != mask || flags.iter().any(|f| !b.flags.contains(*f)) {
             bail!("this Hyprland takes key bindings in another way than Quick write needs");
         }
     }
@@ -898,24 +1030,25 @@ fn check_holds(
 }
 
 /// Hyprland's modifier bits a hold key can set.
-fn own_masks(key: RightKey) -> &'static [u32] {
-    match key {
-        RightKey::Control => &[4],
-        RightKey::Shift => &[1],
-        RightKey::Option => &[128, 8],
+fn own_masks(key: HoldKey) -> &'static [u32] {
+    match key.modifier() {
+        Some(Modifier::Control) => &[4],
+        Some(Modifier::Shift) => &[1],
+        Some(Modifier::Option) => &[128, 8],
+        None => &[],
     }
 }
 
 /// The user's bind that already means something for holding `keys`.
-fn user_bind<'a>(binds: &'a [UserBind], keys: &Combo) -> Option<(RightKey, &'a UserBind)> {
-    let is_key = |b: &UserBind, k: RightKey| {
+fn user_bind<'a>(binds: &'a [UserBind], keys: &Combo) -> Option<(HoldKey, &'a UserBind)> {
+    let is_key = |b: &UserBind, k: HoldKey| {
         b.key == format!("code:{}", k.code())
             || k.keysyms()
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(&canonical_key(&b.key)))
     };
     for b in binds {
-        if b.description.starts_with(MARKER) || !(b.submap.is_empty() || b.universal) {
+        if b.is_ours() || !(b.submap.is_empty() || b.universal) {
             continue;
         }
         for k in keys {
@@ -968,7 +1101,10 @@ pub fn notes(is_conf: bool) -> Vec<String> {
         "Close your app launcher before you dictate: the text can go into the launcher instead of your app. Quick write only notices fuzzel, rofi, wofi, walker and anyrun.".to_owned(),
         "After Claude is closed, Hyprland keeps the window rules of the Quick write card, switched off, until its configuration is reloaded.".to_owned(),
     ];
-    if !is_conf {
+    if is_conf {
+        out.push("If you add a binding for the Quick write key with \"hyprctl keyword\" while Quick write is on, that key does nothing in your apps, also after Claude is closed, until the Hyprland configuration is reloaded.".to_owned());
+    } else {
+        out.push("If the Quick write key was a function key such as F8, Hyprland 0.56 keeps its binding in the same way.".to_owned());
         out.push("When Quick write changes its keys, Hyprland clears the list of configuration errors it shows. The errors come back when the configuration is reloaded.".to_owned());
     }
     out
@@ -1014,6 +1150,18 @@ pub fn record_dir(paths: &Paths) -> Result<PathBuf> {
     )
 }
 
+/// The user has a bind that would go with ours, made after ours.
+#[derive(Debug)]
+struct Taken(HoldKey);
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} has got another binding", self.0.label())
+    }
+}
+
+impl std::error::Error for Taken {}
+
 /// The binds are in the compositor, under the process's id. The card's rules
 /// are shared by processes with the same card.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1022,9 +1170,23 @@ struct Data {
     slot: usize,
     app_id: String,
     title: String,
+    /// The keyboards its hold keys are bound on, for a process that has to bind
+    /// them again.
+    devices: BTreeSet<String>,
+    /// See [`TEST_UNSCOPED_ENV`].
+    every_keyboard: bool,
 }
 
 impl Data {
+    fn new(slot: usize, hud: &HudMatch) -> Self {
+        Self {
+            slot,
+            app_id: hud.app_id.clone(),
+            title: hud.title.clone(),
+            ..Self::default()
+        }
+    }
+
     fn has_card(&self, hud: &HudMatch) -> bool {
         self.app_id == hud.app_id && self.title == hud.title
     }
@@ -1067,7 +1229,7 @@ pub fn finish(
         return Ok(());
     }
     let is_conf = is_conf(sock)?;
-    remove_process(sock, is_conf, me.pid)?;
+    remove_process(sock, is_conf, &records, me.pid)?;
     leave_rules(sock, is_conf, &records, me.pid, hud)?;
     records.remove(me.pid);
     Ok(())
@@ -1081,7 +1243,7 @@ fn clean_dead(sock: &Path, is_conf: bool, records: &Records) -> Result<()> {
                 "removing binds left by a killed process ({})",
                 e.pid
             ));
-            remove_process(sock, is_conf, e.pid)?;
+            remove_process(sock, is_conf, records, e.pid)?;
             if !e.data.title.is_empty() {
                 let hud = HudMatch {
                     app_id: e.data.app_id.clone(),
@@ -1109,6 +1271,8 @@ pub struct Hyprland {
     conf: bool,
     /// The binds for the other keys (`hyprland.conf` only).
     strays: Strays,
+    /// What of ours stays in Hyprland ([`conf::left`]).
+    left: BTreeSet<String>,
     /// The user was told that a keyboard is left out.
     told_skipped: bool,
     names: Names,
@@ -1120,7 +1284,7 @@ pub struct Hyprland {
     /// As asked for, before refusals.
     roles: Roles,
     /// Bound now.
-    keys: BTreeSet<RightKey>,
+    keys: BTreeSet<HoldKey>,
     devices: BTreeSet<String>,
     devices_read: Instant,
     /// Keys to take.
@@ -1140,6 +1304,8 @@ pub struct Hyprland {
     broken_times: u32,
     /// They were not bound again after a reload: `tick` does it.
     rebind: bool,
+    /// See [`Backend::bound_again`].
+    news: Option<KeyReport>,
     cleaned: Instant,
     /// `None`: no rules yet. Else whether the HUD may take the focus.
     hud_open: Option<bool>,
@@ -1200,6 +1366,7 @@ impl Hyprland {
             sock: paths.sock,
             conf,
             strays: Strays::None,
+            left: BTreeSet::new(),
             told_skipped: false,
             names,
             hud,
@@ -1220,6 +1387,7 @@ impl Hyprland {
             broken: None,
             broken_times: 0,
             rebind: false,
+            news: None,
             hud_dirty: false,
             cleaned: Instant::now(),
             hud_open: None,
@@ -1274,15 +1442,13 @@ impl Hyprland {
 
     /// Requests that remove the binds for the other keys. The hold keys stay:
     /// one can be down.
-    fn drop_strays(&self) -> Result<Vec<String>> {
+    fn drop_strays(&mut self) -> Result<Vec<String>> {
         let binds = listed(&self.sock)?;
-        let mut cmds = conf::unbind(&binds, &self.names.marker(), Part::Holds);
+        self.left = conf::left(&binds, &self.names.marker());
+        let mut cmds = conf::unbind(&binds, &self.names.marker(), Part::Holds, &[]);
         cmds.extend(conf::unbind_held(&binds, &self.names));
-        cmds.retain(|c| {
-            self.keys
-                .iter()
-                .all(|k| !c.ends_with(&format!(", code:{}", k.code())))
-        });
+        let holds = conf::unbind_holds(&self.names, &self.keys);
+        cmds.retain(|c| !holds.contains(c));
         Ok(cmds)
     }
 
@@ -1296,31 +1462,47 @@ impl Hyprland {
         vec!["One keyboard is left out: its name has characters that hyprland.conf cannot hold. The Quick write key does not work on it.".to_owned()]
     }
 
-    /// Bind `self.keys` on `self.devices` and check that they are there.
+    fn record(&self) -> Data {
+        Data {
+            devices: self.devices.clone(),
+            every_keyboard: self.unscoped,
+            ..Data::new(self.names.slot, &self.hud)
+        }
+    }
+
+    /// Bind `self.keys` on `self.devices` and check that they are there. When one
+    /// of them cannot be bound any more, [`Self::rebind`] is set: `tick` then goes
+    /// through [`Self::set_keys`], which says so.
     fn bind_holds(&mut self) -> Result<()> {
         self.holds_dirty = true;
-        lock(&self.reader).down.clear();
         // An empty device list could mean "every device": bind nothing.
         let nothing = self.keys.is_empty() || (self.devices.is_empty() && !self.unscoped);
         if self.conf {
-            let mut cmds = conf::unbind(&listed(&self.sock)?, &self.names.marker(), Part::Holds);
+            // Nobody else changes such binds meanwhile.
+            let _lock = self.records.lock()?;
+            self.records.write(&self.record())?;
+            let others = others_of(self.records.all(), self.names.pid);
+            let binds = listed(&self.sock)?;
+            if let Some((key, _)) = conf::in_the_way(&binds, &self.keys) {
+                self.rebind = true;
+                return Err(Taken(key).into());
+            }
+            self.left = conf::left(&binds, &self.names.marker());
+            let mut cmds = conf::unbind(&binds, &self.names.marker(), Part::Holds, &others);
             if !nothing {
                 let devices = (!self.unscoped).then_some(&self.devices);
-                cmds.extend(conf::holds(&self.names, &self.keys, devices)?);
+                let holds = conf::holds(&self.names, &self.keys, devices)?;
+                cmds.extend(conf::without(holds, &self.left));
             }
+            self.reader_keys();
             send_all(&self.sock, &cmds)?;
             self.strays = Strays::None;
         } else if nothing {
-            send(
-                &self.sock,
-                &format!(
-                    "eval {}{}drop_binds(P.hold); drop_binds(P.stray); P.hold = {{}}; P.stray = {{}}",
-                    lua_drop(),
-                    self.names.table()
-                ),
-            )?;
+            self.reader_keys();
+            send(&self.sock, &lua_no_holds(&self.names))?;
         } else {
             let devices = (!self.unscoped).then_some(&self.devices);
+            self.reader_keys();
             send(&self.sock, &lua_hold(&self.names, &self.keys, devices))?;
         }
         if nothing {
@@ -1344,6 +1526,13 @@ impl Hyprland {
         there
     }
 
+    /// What counts from here on, and nothing of it is down.
+    fn reader_keys(&self) {
+        let mut reader = lock(&self.reader);
+        reader.bound = self.keys.clone();
+        reader.down.clear();
+    }
+
     /// Make Hyprland take exactly `self.swallow`.
     fn sync_swallow(&mut self) -> Result<()> {
         if !self.swallow_exists && self.swallow.is_empty() && !self.swallow_dirty {
@@ -1354,11 +1543,14 @@ impl Hyprland {
         let release = !self.swallow.is_empty() || !lock(&self.reader).taken.is_empty();
         if self.conf {
             let marker = self.names.marker();
-            let mut cmds = conf::unbind(&listed(&self.sock)?, &marker, Part::Swallow);
-            cmds.extend(conf::swallow(&self.names, &self.swallow, release));
+            let binds = listed(&self.sock)?;
+            self.left = conf::left(&binds, &marker);
+            let mut cmds = conf::unbind(&binds, &marker, Part::Swallow, &[]);
+            let mut new = conf::swallow(&self.names, &self.swallow, release);
             if self.strays == Strays::All {
-                cmds.extend(conf::held(&self.names, &self.swallow));
+                new.extend(conf::held(&self.names, &self.swallow));
             }
+            cmds.extend(conf::without(new, &self.left));
             send_all(&self.sock, &cmds)?;
             self.swallow_exists = true;
             self.releases_on = release;
@@ -1391,11 +1583,7 @@ fn join(sock: &Path, is_conf: bool, records: &Records, hud: &HudMatch) -> Result
     let slot = (0..SLOTS)
         .find(|s| others.iter().all(|e| e.data.slot != *s))
         .ok_or_else(|| anyhow!("Quick write already runs in {SLOTS} other Claude profiles"))?;
-    records.write(&Data {
-        slot,
-        app_id: hud.app_id.clone(),
-        title: hud.title.clone(),
-    })?;
+    records.write(&Data::new(slot, hud))?;
     Ok(Names {
         pid: std::process::id(),
         slot,
@@ -1416,7 +1604,7 @@ fn also_bound(binds: &[UserBind], keys: &BTreeSet<SwallowKey>) -> Vec<String> {
         .filter(|key| {
             let (name, ctrl) = swallow_key(**key);
             binds.iter().any(|b| {
-                !b.description.starts_with(MARKER)
+                !b.is_ours()
                     && (b.submap.is_empty() || b.universal)
                     && !b.release
                     && (b.ignore_mods || b.mask == if ctrl { 4 } else { 0 })
@@ -1452,6 +1640,7 @@ impl Backend for Hyprland {
             hud_over_fullscreen: true,
             window: true,
             field: false,
+            hold_keys: HoldKeys::new(&super::BY_CODE),
             notes,
             setup: Vec::new(),
         }
@@ -1470,25 +1659,17 @@ impl Backend for Hyprland {
                 self.failed = true;
                 let why = format!("your Hyprland key bindings could not be read: {e:#}");
                 for role in roles.0.keys() {
-                    report.refused.insert(*role, why.clone());
+                    report.refused.insert(*role, why.clone().into());
                 }
                 return report;
             }
         };
         for (role, combo) in &roles.0 {
-            if let Some((key, b)) = user_bind(&binds, combo) {
-                let what = if b.description.is_empty() {
-                    b.key.clone()
-                } else {
-                    format!("\"{}\"", b.description)
-                };
-                report.refused.insert(
-                    *role,
-                    format!(
-                        "{} is already used by your Hyprland configuration ({what})",
-                        key.label()
-                    ),
-                );
+            let there = user_bind(&binds, combo);
+            let in_the_way = || conf::in_the_way(&binds, combo).filter(|_| self.conf);
+            if let Some((key, b)) = there.or_else(in_the_way) {
+                let why = Refused::owned(key.label(), "Hyprland", &b.shown());
+                report.refused.insert(*role, why);
             } else {
                 keys.extend(combo);
                 report.bound.push(*role);
@@ -1516,11 +1697,13 @@ impl Backend for Hyprland {
         report.notes = self.skipped_keyboards();
         if let Err(e) = self.bind_holds() {
             self.failed = true;
-            for role in std::mem::take(&mut report.bound) {
-                report.refused.insert(role, format!("{e:#}"));
-            }
+            // Another process has the lock: `tick` tries again, and nothing was
+            // done that had to be undone.
+            let busy = e.is::<records::Busy>();
+            self.rebind |= busy;
+            report.fail(&format!("{e:#}"));
             self.keys.clear();
-            if let Err(e) = self.bind_holds() {
+            if !busy && let Err(e) = self.bind_holds() {
                 super::log(format!("undoing the binds: {e:#}"));
             }
         }
@@ -1532,19 +1715,25 @@ impl Backend for Hyprland {
         self.set_keys(&roles)
     }
 
+    fn bound_again(&mut self) -> Option<KeyReport> {
+        self.news.take()
+    }
+
     /// Lua binds switch themselves, in the press handler (see the module text).
-    fn watch(&mut self, _held: &Combo, pressed: Instant) -> Result<()> {
+    fn watch(&mut self, held: &Combo, pressed: Instant) -> Result<()> {
+        // A second key into a hold: both are hold keys, so nothing is missing.
         if !self.conf || self.strays == Strays::All {
             return Ok(());
         }
-        let devices = (!self.unscoped).then_some(&self.devices);
         let mut cmds = if self.strays == Strays::None {
             Vec::new()
         } else {
             self.drop_strays()?
         };
-        cmds.extend(conf::strays(&self.names, &self.keys, devices)?);
-        cmds.extend(conf::held(&self.names, &self.swallow));
+        let devices = (!self.unscoped).then_some(&self.devices);
+        let mut new = conf::strays(&self.names, &self.keys, held, devices)?;
+        new.extend(conf::held(&self.names, &self.swallow));
+        cmds.extend(conf::without(new, &self.left));
         self.strays = Strays::Some;
         send_all(&self.sock, &cmds).context("the other keys cannot be watched")?;
         self.strays = Strays::All;
@@ -1620,6 +1809,7 @@ impl Backend for Hyprland {
         }
         self.swallow_exists = false;
         self.strays = Strays::None;
+        self.left.clear();
         self.broken = None;
         self.broken_times = 0;
         if let Err(e) = self.sync_swallow() {
@@ -1629,10 +1819,9 @@ impl Backend for Hyprland {
         self.devices.clear();
         let roles = self.roles.clone();
         let report = self.set_keys(&roles);
-        problems.extend(report.notes);
-        for (role, why) in report.refused {
-            problems.push(format!("the {} key is off: {why}", role.as_str()));
-        }
+        problems.extend(report.problems());
+        problems.extend(report.notes.iter().cloned());
+        self.news = Some(report);
         self.rebind = self.failed;
         problems
     }
@@ -1644,6 +1833,7 @@ impl Backend for Hyprland {
     }
 
     fn tick(&mut self) -> Vec<String> {
+        let mut problems = Vec::new();
         if self.strays == Strays::Some {
             self.unwatch();
         }
@@ -1661,10 +1851,17 @@ impl Backend for Hyprland {
         }
         if self.rebind {
             let roles = self.roles.clone();
-            self.set_keys(&roles);
+            let had = |c: &Combo| c.iter().all(|k| self.keys.contains(k));
+            let had: Vec<_> = roles.0.iter().filter(|(_, c)| had(c)).collect();
+            let mut report = self.set_keys(&roles);
+            self.news = Some(report.clone());
+            // Only what is new.
+            report
+                .refused
+                .retain(|r, _| had.iter().any(|(h, _)| *h == r));
+            problems.extend(report.problems());
             self.rebind = self.failed && self.broken_times < BROKEN_TRIES;
-        }
-        if self.holds_dirty
+        } else if self.holds_dirty
             && let Err(e) = self.bind_holds()
         {
             super::log(format!("the hold keys: {e:#}"));
@@ -1680,12 +1877,12 @@ impl Backend for Hyprland {
             }
         }
         if self.devices_read.elapsed() < DEVICE_POLL || self.keys.is_empty() || self.unscoped {
-            return Vec::new();
+            return problems;
         }
         self.devices_read = Instant::now();
         // Not while a hold key is down: its release would be lost.
         if lock(&self.reader).is_held() {
-            return Vec::new();
+            return problems;
         }
         match self.physical() {
             Ok(now) if now != self.devices => {
@@ -1694,12 +1891,12 @@ impl Backend for Hyprland {
                 if let Err(e) = self.bind_holds() {
                     super::log(format!("binding the new keyboards: {e:#}"));
                 }
-                return self.skipped_keyboards();
+                problems.extend(self.skipped_keyboards());
             }
             Ok(_) => {}
             Err(e) => super::log(format!("cannot list keyboards: {e:#}")),
         }
-        Vec::new()
+        problems
     }
 
     fn shutdown(&mut self) {
@@ -1708,8 +1905,10 @@ impl Backend for Hyprland {
         }
         self.released = true;
         let _ = self.sub.shutdown(std::net::Shutdown::Both);
-        let binds = remove_process(&self.sock, self.conf, self.names.pid);
-        let rules = match self.records.lock() {
+        // Without the lock as well: it is better to have the binds gone.
+        let lock = self.records.lock();
+        let binds = remove_process(&self.sock, self.conf, &self.records, self.names.pid);
+        let rules = match lock {
             Ok(_lock) if self.hud_open.is_some() => leave_rules(
                 &self.sock,
                 self.conf,
@@ -1761,10 +1960,13 @@ mod tests {
     #[test]
     fn hold_script() {
         let devs = BTreeSet::from(["kbd\"x".to_owned()]);
-        let keys = BTreeSet::from([RightKey::Control, RightKey::Shift]);
+        let keys = BTreeSet::from([HoldKey::RightControl, HoldKey::RightShift]);
         let s = lua_hold(&names(), &keys, Some(&devs));
         assert!(s.starts_with("eval "));
-        assert!(s.contains("ipairs({105, 62})"), "{s}");
+        assert!(
+            s.contains("ipairs({105, 62})") && s.contains("ipairs({})"),
+            "{s}"
+        );
         assert!(s.contains(r#"device = {inclusive = true, list = {"kbd\"x"}}"#));
         assert!(s.contains("release = true, locked = true"));
         assert!(s.contains(r#""claude-qw-77 down ""#));
@@ -1777,8 +1979,8 @@ mod tests {
         ] {
             assert!(s.contains(&format!("{flag} = true")), "{flag}");
         }
-        // Every bind carries the tag, and nothing else spells modifiers.
-        assert_eq!(s.matches("hl.bind(").count(), 5);
+        // Every bind carries the tag but the one for a press that takes its key.
+        assert_eq!(s.matches("hl.bind(").count(), 7);
         assert_eq!(s.matches(&lua_str(&tag_mask(0))).count(), 5);
         assert!(!lua_hold(&names(), &keys, None).contains("device ="));
     }
@@ -1806,6 +2008,13 @@ mod tests {
         for s in [lua_remove_process(5), s] {
             assert!(s.contains("if tostring(b) ~= \"HL.Keybind(expired)\" then"));
         }
+        // On 0.56 a bind without modifiers is never removed.
+        for s in [lua_remove_process(5), lua_no_holds(&names())] {
+            assert!(s.contains("drop_press(); drop_binds(P.hold)"));
+            assert!(s.contains(
+                "elseif tostring(e.bind) ~= \"HL.Keybind(expired)\" then e.bind:set_enabled(false)"
+            ));
+        }
     }
 
     #[test]
@@ -1827,25 +2036,28 @@ mod tests {
 
     #[test]
     fn events_make_pairs_and_edges() {
-        let mut r = Reader::default();
+        let mut r = Reader {
+            bound: HoldKey::all().collect(),
+            ..Reader::default()
+        };
         let m = "claude-qw-77";
         let mut key = |s: &str| r.line(m, &format!("custom>>claude-qw-77 {s}"));
         let press = |key, with| vec![Raw::Key(KeyEvent::Press { key, with })];
-        assert_eq!(key("down 105"), press(RightKey::Control, None));
+        assert_eq!(key("down 105"), press(HoldKey::RightControl, None));
         assert_eq!(
             key("down 62"),
-            press(RightKey::Shift, Some(RightKey::Control))
+            press(HoldKey::RightShift, Some(HoldKey::RightControl))
         );
         assert_eq!(key("up 105"), vec![Raw::Key(KeyEvent::Release)]);
         assert_eq!(
             key("down 105"),
-            press(RightKey::Control, Some(RightKey::Shift))
+            press(HoldKey::RightControl, Some(HoldKey::RightShift))
         );
         key("up 105");
         key("up 62");
         assert_eq!(key("stray"), vec![Raw::Key(KeyEvent::Stray)]);
-        assert_eq!(key("down 62"), press(RightKey::Shift, None));
-        assert_eq!(key("down 37"), vec![]);
+        assert_eq!(key("down 62"), press(HoldKey::RightShift, None));
+        assert_eq!(key("down 38"), vec![]);
         // The release is reported for the key that was taken.
         assert_eq!(
             key("sd ctrl-return"),
@@ -1859,10 +2071,10 @@ mod tests {
         // 0.56 with Lua: a key without a symbol runs all of them.
         key("down 105");
         assert_eq!(key("none"), vec![Raw::Key(KeyEvent::Stray)]);
-        assert_eq!(key("down 105"), press(RightKey::Control, None));
+        assert_eq!(key("down 105"), press(HoldKey::RightControl, None));
         key("up 105");
         // The same during a real hold: a stray comes first, not a new press.
-        assert_eq!(key("down 105"), press(RightKey::Control, None));
+        assert_eq!(key("down 105"), press(HoldKey::RightControl, None));
         assert_eq!(key("down 105"), vec![Raw::Key(KeyEvent::Stray)]);
         key("down 62");
         assert_eq!(key("none"), vec![Raw::Key(KeyEvent::Stray)]);
@@ -1931,24 +2143,25 @@ bindlrnd\n\tmodmask: 255\n\tsubmap: \n\tkey: SHIFT + CAPS + MOD5 + code:62\n\tke
         assert_eq!(binds.len(), 4);
         assert!(binds[0].release && !binds[1].release);
         assert_eq!(binds[3].key, "code:62");
-        let c = |k: &[RightKey]| k.iter().copied().collect::<Combo>();
-        let hit = user_bind(&binds, &c(&[RightKey::Control])).unwrap();
-        assert_eq!(hit.1.description, "Dictation");
+        let c = |k: &[HoldKey]| k.iter().copied().collect::<Combo>();
+        let hit = user_bind(&binds, &c(&[HoldKey::RightControl])).unwrap();
+        assert_eq!(hit.1.shown(), "\"Dictation\"");
+        assert_eq!(binds[2].shown(), "\"x\" in the submap \"resize\"");
         assert!(
-            user_bind(&binds, &c(&[RightKey::Shift])).is_none(),
+            user_bind(&binds, &c(&[HoldKey::RightShift])).is_none(),
             "Super + it"
         );
         assert!(
-            user_bind(&binds, &c(&[RightKey::Option])).is_none(),
+            user_bind(&binds, &c(&[HoldKey::RightOption])).is_none(),
             "submap"
         );
-        assert!(user_bind(&binds, &c(&[RightKey::Control, RightKey::Shift])).is_some());
+        assert!(user_bind(&binds, &c(&[HoldKey::RightControl, HoldKey::RightShift])).is_some());
         // Written without spaces.
         let tight = parse_binds("bindd\n\tmodmask: 4\n\tsubmap: \n\tkey: CTRL+code:105\n");
-        assert!(user_bind(&tight, &c(&[RightKey::Control])).is_some());
+        assert!(user_bind(&tight, &c(&[HoldKey::RightControl])).is_some());
         let pair = parse_binds("bindd\n\tmodmask: 4\n\tsubmap: \n\tkey: Shift_R\n");
-        assert!(user_bind(&pair, &c(&[RightKey::Control, RightKey::Shift])).is_some());
-        assert!(user_bind(&pair, &c(&[RightKey::Shift])).is_none());
+        assert!(user_bind(&pair, &c(&[HoldKey::RightControl, HoldKey::RightShift])).is_some());
+        assert!(user_bind(&pair, &c(&[HoldKey::RightShift])).is_none());
     }
 
     #[test]
@@ -1977,7 +2190,7 @@ bindlrnd\n\tmodmask: 255\n\tsubmap: \n\tkey: SHIFT + CAPS + MOD5 + code:62\n\tke
     #[test]
     fn the_hold_binds_are_checked() {
         let n = names();
-        let keys = BTreeSet::from([RightKey::Control]);
+        let keys = BTreeSet::from([HoldKey::RightControl]);
         // `hyprctl binds` on 0.56.2 and 0.57.2.
         let old = |f: &str, mask: u32, code: u8| {
             format!(
@@ -2032,9 +2245,9 @@ bind\n\tflags: submap_universal\n\tmodmask: 0\n\tsubmap: resize\n\tkey: code:108
 bind\n\tflags: \n\tmodmask: 0\n\tsubmap: resize\n\tkey: Escape\n\tdescription: u4\n";
         let binds = parse_binds(text);
         for (key, name) in [
-            (RightKey::Control, "u1"),
-            (RightKey::Shift, "u2"),
-            (RightKey::Option, "u3"),
+            (HoldKey::RightControl, "u1"),
+            (HoldKey::RightShift, "u2"),
+            (HoldKey::RightOption, "u3"),
         ] {
             let hit = user_bind(&binds, &Combo::from([key])).unwrap();
             assert_eq!(hit.1.description, name);
@@ -2058,7 +2271,7 @@ bind\n\tflags: \n\tmodmask: 0\n\tsubmap: resize\n\tkey: Escape\n\tdescription: u
             also_bound(&b, &BTreeSet::from([SwallowKey::Escape])).len(),
             1
         );
-        assert!(user_bind(&b, &Combo::from([RightKey::Control])).is_some());
+        assert!(user_bind(&b, &Combo::from([HoldKey::RightControl])).is_some());
     }
 
     #[test]
@@ -2093,5 +2306,55 @@ bind\n\tflags: \n\tmodmask: 0\n\tsubmap: resize\n\tkey: Escape\n\tdescription: u
         ] {
             assert!(!unscoped(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn a_function_key_is_taken() {
+        let keys = BTreeSet::from([HoldKey::RightControl, HoldKey::F(8)]);
+        let s = lua_hold(&names(), &keys, None);
+        assert!(s.contains("ipairs({105})") && s.contains("ipairs({74})"));
+        // With the empty mask, and so that 0.57 passes on the other keys.
+        assert!(s.contains(r#"hl.bind("code:" .. c, function()"#));
+        assert!(s.contains("{auto_consuming = true, dont_inhibit = true, transparent = true"));
+        assert_ne!(other_bits(0), tag_bits(0));
+
+        let n = names();
+        let one = |flags: &str, mask: u32| {
+            format!(
+                "bind\n\tflags: {flags}\n\tmodmask: {mask}\n\tsubmap: \n\tkey: code:74\n\tkeycode: 74\n\tdescription: claude-qw-77\n\n"
+            )
+        };
+        let shared = "non_consuming, transparent, ignore_mods, dont_inhibit, submap_universal, device_inclusive";
+        let up = one(&format!("locked, release, {shared}"), 255);
+        let other = one(shared, other_bits(0));
+        let good = "transparent, dont_inhibit, submap_universal, device_inclusive, auto_consuming";
+        let key = BTreeSet::from([HoldKey::F(8)]);
+        let ok = |down: &str| {
+            let t = [down, &up, &other].concat();
+            check_holds(&parse_binds(&t), &n, &key, true, true).is_ok()
+        };
+        assert!(ok(&one(good, 0)));
+        assert!(!ok(&one(good, 255)), "Alt+F8 would start it");
+        assert!(!ok(&one(shared, 0)), "the app would get it");
+        assert!(!ok(&one(&good.replace(", auto_consuming", ""), 0)));
+        // `hyprctl binds` on 0.56.2 has letters.
+        let old = |flags: &str, mask: u32| {
+            format!(
+                "bind{flags}\n\tmodmask: {mask}\n\tkey: \n\tkeycode: 74\n\tdescription: claude-qw-77\n\n"
+            )
+        };
+        let both = [old("d", 0), old("lrnd", 255)].concat();
+        assert!(check_holds(&parse_binds(&both), &n, &key, true, true).is_ok());
+        let shared = [old("nd", 0), old("lrnd", 255)].concat();
+        assert!(check_holds(&parse_binds(&shared), &n, &key, true, true).is_err());
+        // The user's own.
+        let theirs = parse_binds(
+            "bindd\n\tmodmask: 0\n\tsubmap: \n\tkey: F8\n\nbindd\n\tmodmask: 64\n\tsubmap: \n\tkey: F9\n",
+        );
+        assert!(user_bind(&theirs, &Combo::from([HoldKey::F(8)])).is_some());
+        assert!(
+            user_bind(&theirs, &Combo::from([HoldKey::F(9)])).is_none(),
+            "Super+F9"
+        );
     }
 }

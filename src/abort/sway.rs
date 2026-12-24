@@ -139,8 +139,8 @@ pub(crate) fn run_commands(
         .collect())
 }
 
-/// The pid of the process at the other end (sway), via `SO_PEERCRED`.
-fn peer_pid(s: &UnixStream) -> Option<u32> {
+/// The pid of the process at the other end (the compositor), via `SO_PEERCRED`.
+pub(crate) fn peer_pid(s: &UnixStream) -> Option<u32> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,

@@ -29,7 +29,8 @@ pub enum Command {
     /// when `show` names an unknown output.
     Overlay,
     /// Long-running desktop side of Quick write (optional contract addition):
-    /// JSON lines, requests on stdin, events and responses on stdout. sway and Hyprland.
+    /// JSON lines, requests on stdin, events and responses on stdout. sway, Hyprland,
+    /// Umbriel, Wayfire and niri.
     ///
     /// Hold keys, focused-field probe, clipboard, paste and the placement of
     /// the Quick write card, protocol 1. A desktop that cannot be served
@@ -194,6 +195,9 @@ pub enum Command {
         #[command(flatten)]
         ax: cu_atspi::cli::AxActionFlags,
     },
+    /// Internal: niri starts it for a key of `quick-write`.
+    #[command(hide = true)]
+    QuickWriteSignal { words: Vec<String> },
     /// The element with keyboard focus (role, selection, caret, takes text).
     AxFocused {
         #[command(flatten)]

@@ -21,17 +21,63 @@ const MAX_KEYMAP: u32 = 4 << 20;
 
 /// The seat's layouts. An error for a keymap that is not a real keyboard's.
 pub fn layouts(conn: &Conn) -> Result<Layouts> {
+    Ok(Layouts::parse(&real_keymap(conn)?))
+}
+
+/// XKB code and first symbol per layout of every key, from the same keymap.
+pub fn key_symbols(conn: &Conn) -> Result<Vec<(u32, Vec<String>)>> {
+    Ok(keys(&real_keymap(conn)?)
+        .into_iter()
+        .filter_map(|(code, s)| Some((code?, s.into_iter().map(|(_, s)| s.to_owned()).collect())))
+        .collect())
+}
+
+fn real_keymap(conn: &Conn) -> Result<String> {
     let map = keymap(conn)?;
     if key_codes(&map).len() < REAL {
         bail!("the keymap is a virtual keyboard's");
     }
-    Ok(Layouts::parse(&map))
+    Ok(map)
 }
 
 /// A real keyboard's keymap has at least this many keys.
 const REAL: usize = 30;
 /// XKB key code of V on a standard keyboard (evdev `KEY_V`).
-const STANDARD_V: u32 = 55;
+pub const STANDARD_V: u32 = 55;
+
+/// Those of `codes` (XKB) that are no modifier key in some layout, for example a
+/// Compose key. An error for a keymap that is not a real keyboard's.
+pub fn not_modifiers(conn: &Conn, codes: &[u8]) -> Result<Vec<u8>> {
+    Ok(plain_keys(&real_keymap(conn)?, codes))
+}
+
+fn plain_keys(keymap: &str, codes: &[u8]) -> Vec<u8> {
+    keys(keymap)
+        .into_iter()
+        .filter(|(_, symbols)| !symbols.iter().all(|(_, s)| is_modifier(s)))
+        .filter_map(|(code, _)| u8::try_from(code?).ok())
+        .filter(|code| codes.contains(code))
+        .collect()
+}
+
+/// Shift, Ctrl, Alt, Meta, Super, Hyper and AltGr, by name or number.
+fn is_modifier(sym: &str) -> bool {
+    let number = sym
+        .strip_prefix("0x")
+        .and_then(|h| u32::from_str_radix(h, 16).ok());
+    match number {
+        Some(n) => matches!(n, 0xffe1..=0xffee | 0xfe03 | 0xfe11) && n != 0xffe5 && n != 0xffe6,
+        None => {
+            matches!(sym, "ISO_Level3_Shift" | "ISO_Level5_Shift")
+                || sym
+                    .strip_suffix("_L")
+                    .or_else(|| sym.strip_suffix("_R"))
+                    .is_some_and(|m| {
+                        matches!(m, "Shift" | "Control" | "Alt" | "Meta" | "Super" | "Hyper")
+                    })
+        }
+    }
+}
 
 // ------------------------------------------------------------ keymap text
 
@@ -51,20 +97,25 @@ struct Layout {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layouts(Vec<Layout>);
 
+/// Every key of the `xkb_symbols` section, with its code.
+fn keys(keymap: &str) -> Vec<(Option<u32>, Symbols<'_>)> {
+    let codes = key_codes(keymap);
+    let symbols = keymap.find("xkb_symbols").map_or("", |at| &keymap[at..]);
+    symbols
+        .split("key <")
+        .skip(1)
+        .filter_map(|part| {
+            let (name, rest) = part.split_once('>')?;
+            let body = rest.split("};").next().unwrap_or(rest);
+            let code = codes.get(name.trim()).copied();
+            Some((code, first_symbols(body)))
+        })
+        .collect()
+}
+
 impl Layouts {
     fn parse(keymap: &str) -> Self {
-        let codes = key_codes(keymap);
-        let symbols = keymap.find("xkb_symbols").map_or("", |at| &keymap[at..]);
-        let keys: Vec<(Option<u32>, Symbols)> = symbols
-            .split("key <")
-            .skip(1)
-            .filter_map(|part| {
-                let (name, rest) = part.split_once('>')?;
-                let body = rest.split("};").next().unwrap_or(rest);
-                let code = codes.get(name.trim()).copied();
-                Some((code, first_symbols(body)))
-            })
-            .collect();
+        let keys = keys(keymap);
         let count = keys.iter().flat_map(|(_, s)| s).map(|(g, _)| g + 1).max();
         let mut out = vec![Layout::default(); count.unwrap_or(0)];
         for (code, symbols) in &keys {
@@ -345,5 +396,31 @@ xkb_symbols "(unnamed)" {
     fn the_standard_key_is_where_our_own_keymap_has_v() {
         let ours = crate::input::keymap::generate_keymap(&[0x76]);
         assert_eq!(ours.placements[0].evdev_code + 8, STANDARD_V);
+    }
+
+    #[test]
+    fn keys_that_are_no_modifiers() {
+        let map = |ralt: &str| {
+            format!(
+                "xkb_keycodes \"x\" {{ <RCTL> = 105; <RALT> = 108; }};\nxkb_types \"x\" {{}};\nxkb_symbols \"x\" {{\n\tkey <RCTL> {{\t[ Control_R ] }};\n\tkey <RALT> {{ {ralt} }};\n}};"
+            )
+        };
+        let odd = |ralt: &str| plain_keys(&map(ralt), &[105, 62, 108]);
+        for fine in [
+            "type= \"ONE_LEVEL\", [ ISO_Level3_Shift ]",
+            "[ Alt_R, Meta_R ]",
+            "[ 0xfe03 ]",
+            "symbols[1]= [ Alt_R ], symbols[2]= [ ISO_Level3_Shift ]",
+        ] {
+            assert!(odd(fine).is_empty(), "{fine}");
+        }
+        for other in [
+            "[ Multi_key ]",
+            "[ 0xff20 ]",
+            "[ Caps_Lock ]",
+            "symbols[1]= [ Alt_R ], symbols[2]= [ Hangul ]",
+        ] {
+            assert_eq!(odd(other), [108], "{other}");
+        }
     }
 }

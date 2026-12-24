@@ -1,13 +1,12 @@
-//! `overlay` against a REAL headless sway (skipped when `sway` is not
-//! installed, unless `WLROOTS_BRIDGE_REQUIRE_SWAY=1`). Private instance only:
+//! `overlay` against a REAL headless sway (ignored unless asked for:
+//! `-- --ignored`). Private instance only:
 //! own short XDG_RUNTIME_DIR, `WLR_BACKENDS=headless`, no input devices,
 //! pixman renderer. Screenshots are taken with the bridge itself.
 //!
 //! `WLB_EVIDENCE_DIR=<dir>` keeps every screenshot (JPEG, as the bridge
 //! returned it) for inspection.
 //!
-//! Needs `foot` for the window tests (two tiled windows side by side); with
-//! `WLROOTS_BRIDGE_REQUIRE_SWAY=1` a missing foot fails instead of skipping.
+//! Needs `foot` for the window tests (two tiled windows side by side).
 
 mod common;
 
@@ -32,22 +31,9 @@ fn have(cmd: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn required() -> bool {
-    std::env::var("WLROOTS_BRIDGE_REQUIRE_SWAY").is_ok_and(|v| v == "1")
-}
-
 macro_rules! require {
     ($cmd:expr) => {
-        if !have($cmd) {
-            if required() {
-                panic!(
-                    "{} is required (WLROOTS_BRIDGE_REQUIRE_SWAY=1) but not installed",
-                    $cmd
-                );
-            }
-            eprintln!("{} not installed: skipping", $cmd);
-            return;
-        }
+        assert!(have($cmd), "{} is not installed", $cmd);
     };
 }
 
@@ -335,6 +321,7 @@ fn assert_rim_and_arrow(s: &Shot, interior: impl Fn([u8; 3]) -> bool) {
 // ----------------------------------------------------------------- tests
 
 #[test]
+#[ignore = "needs sway and foot: cargo test --test overlay_sway -- --ignored"]
 fn doctor_reports_overlay_on_sway() {
     require!("sway");
     let sway = Sway::start();
@@ -357,6 +344,7 @@ fn doctor_reports_overlay_on_sway() {
 }
 
 #[test]
+#[ignore = "needs sway and foot: cargo test --test overlay_sway -- --ignored"]
 fn overlay_draws_and_exits_on_stdin_eof() {
     require!("sway");
     let sway = Sway::start();
@@ -390,6 +378,7 @@ fn overlay_draws_and_exits_on_stdin_eof() {
 }
 
 #[test]
+#[ignore = "needs sway and foot: cargo test --test overlay_sway -- --ignored"]
 fn overlay_dies_with_its_parent() {
     require!("sway");
     let sway = Sway::start();
@@ -470,6 +459,7 @@ fn two_windows(sway: &Sway) -> (String, String) {
 }
 
 #[test]
+#[ignore = "needs sway and foot: cargo test --test overlay_sway -- --ignored"]
 fn enumeration_and_masked_capture_with_the_overlay_up() {
     require!("sway");
     require!("foot");

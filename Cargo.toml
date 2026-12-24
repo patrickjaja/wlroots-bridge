@@ -28,6 +28,10 @@ wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 # only; `bitflags` is what the generated code uses for bitfield enums).
 wayland-scanner = "0.31.10"
 bitflags = "2.13.0"
+# `quick-write` on Umbriel asks logind whether the session is locked. Both are
+# in the tree through cu-atspi, with these features.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt", "time"] }
 
 [profile.release]
 strip = true

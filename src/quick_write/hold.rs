@@ -1,83 +1,232 @@
-//! The hold keys: upstream's key names, which role a set of held keys means,
+//! The hold keys: their names on the wire, which role a set of held keys means,
 //! and the state machine that turns raw key edges into `hold` and `stray`
 //! events. Pure: no compositor, no clock of its own.
+//!
+//! `x11-bridge` carries a copy of this file (`hold_watch/hold.rs`). Nothing in
+//! here may depend on a compositor or on this crate, except `super::proto` for
+//! [`Event`] and [`Role`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::proto::{Event, Role};
 
-/// The keys upstream offers.
+/// A key that can be held. The first three are the ones upstream offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RightKey {
+pub enum HoldKey {
+    RightControl,
+    RightShift,
+    RightOption,
+    LeftControl,
+    LeftShift,
+    LeftOption,
+    /// 1 to 24.
+    F(u8),
+    Pause,
+    ScrollLock,
+    Insert,
+    Menu,
+}
+
+/// What a modifier key does to the next key, left or right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Modifier {
     Control,
     Shift,
     Option,
 }
 
-impl RightKey {
-    pub const ALL: [RightKey; 3] = [RightKey::Control, RightKey::Shift, RightKey::Option];
+/// Keys a desktop treats alike (`caps.holdKeys.classes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    RightModifier,
+    LeftModifier,
+    ModifierPair,
+    /// F1 to F12, Pause, Scroll Lock, Insert and Menu.
+    Function,
+    /// F13 to F24. Most keymaps call them something else.
+    FunctionHigh,
+}
 
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "right-control" => Some(RightKey::Control),
-            "right-shift" => Some(RightKey::Shift),
-            "right-option" => Some(RightKey::Option),
-            _ => None,
+impl Class {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::RightModifier => "right-modifier",
+            Class::LeftModifier => "left-modifier",
+            Class::ModifierPair => "modifier-pair",
+            Class::Function => "function",
+            Class::FunctionHigh => "function-high",
         }
     }
 
-    /// XKB key code (evdev + 8). The physical key, whatever the layout puts
-    /// on it: Right Alt is `ISO_Level3_Shift` on most non-US layouts.
-    pub fn code(self) -> u8 {
-        match self {
-            RightKey::Control => 105,
-            RightKey::Shift => 62,
-            RightKey::Option => 108,
+    /// Of keys that are held together.
+    pub fn of(combo: &Combo) -> Self {
+        match combo.first() {
+            Some(_) if combo.len() > 1 => Class::ModifierPair,
+            Some(key) => key.class(),
+            None => Class::Function,
         }
     }
+}
 
-    pub fn from_code(code: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.code() == code)
+/// F1 to F24: label, wire name, XKB key code, key symbols. Keymaps give the high
+/// ones the names of media keys.
+#[rustfmt::skip]
+const FUNCTION: [(&str, &str, u8, &[&str]); 24] = [
+    ("F1", "f1", 67, &["F1"]),
+    ("F2", "f2", 68, &["F2"]),
+    ("F3", "f3", 69, &["F3"]),
+    ("F4", "f4", 70, &["F4"]),
+    ("F5", "f5", 71, &["F5"]),
+    ("F6", "f6", 72, &["F6"]),
+    ("F7", "f7", 73, &["F7"]),
+    ("F8", "f8", 74, &["F8"]),
+    ("F9", "f9", 75, &["F9"]),
+    ("F10", "f10", 76, &["F10"]),
+    ("F11", "f11", 95, &["F11"]),
+    ("F12", "f12", 96, &["F12"]),
+    ("F13", "f13", 191, &["F13", "XF86Tools"]),
+    ("F14", "f14", 192, &["F14", "XF86Launch5"]),
+    ("F15", "f15", 193, &["F15", "XF86Launch6"]),
+    ("F16", "f16", 194, &["F16", "XF86Launch7"]),
+    ("F17", "f17", 195, &["F17", "XF86Launch8"]),
+    ("F18", "f18", 196, &["F18", "XF86Launch9"]),
+    ("F19", "f19", 197, &["F19"]),
+    ("F20", "f20", 198, &["F20", "XF86AudioMicMute"]),
+    ("F21", "f21", 199, &["F21", "XF86TouchpadToggle"]),
+    ("F22", "f22", 200, &["F22", "XF86TouchpadOn"]),
+    ("F23", "f23", 201, &["F23", "XF86TouchpadOff"]),
+    ("F24", "f24", 202, &["F24"]),
+];
+
+impl HoldKey {
+    pub const MODIFIERS: [HoldKey; 6] = [
+        HoldKey::RightControl,
+        HoldKey::RightShift,
+        HoldKey::RightOption,
+        HoldKey::LeftControl,
+        HoldKey::LeftShift,
+        HoldKey::LeftOption,
+    ];
+
+    /// Every key there is.
+    pub fn all() -> impl Iterator<Item = HoldKey> {
+        Self::MODIFIERS
+            .into_iter()
+            .chain((1..=24).map(HoldKey::F))
+            .chain([
+                HoldKey::Pause,
+                HoldKey::ScrollLock,
+                HoldKey::Insert,
+                HoldKey::Menu,
+            ])
     }
 
-    /// Key names a user's own binding of this key can use.
-    pub fn keysyms(self) -> &'static [&'static str] {
+    fn row(self) -> (&'static str, &'static str, u8, &'static [&'static str]) {
         match self {
-            RightKey::Control => &["Control_R"],
-            RightKey::Shift => &["Shift_R"],
-            RightKey::Option => &["Alt_R", "ISO_Level3_Shift"],
+            HoldKey::RightControl => ("Right Ctrl", "right-control", 105, &["Control_R"]),
+            HoldKey::RightShift => ("Right Shift", "right-shift", 62, &["Shift_R"]),
+            HoldKey::RightOption => (
+                "Right Alt",
+                "right-option",
+                108,
+                &["Alt_R", "ISO_Level3_Shift"],
+            ),
+            HoldKey::LeftControl => ("Left Ctrl", "left-control", 37, &["Control_L"]),
+            HoldKey::LeftShift => ("Left Shift", "left-shift", 50, &["Shift_L"]),
+            HoldKey::LeftOption => ("Left Alt", "left-option", 64, &["Alt_L"]),
+            HoldKey::F(n) => FUNCTION[usize::from(n.clamp(1, 24)) - 1],
+            HoldKey::Pause => ("Pause", "pause", 127, &["Pause"]),
+            HoldKey::ScrollLock => ("Scroll Lock", "scroll-lock", 78, &["Scroll_Lock"]),
+            HoldKey::Insert => ("Insert", "insert", 118, &["Insert"]),
+            HoldKey::Menu => ("Menu", "menu", 135, &["Menu"]),
         }
     }
 
     /// What users call the key.
     pub fn label(self) -> &'static str {
+        self.row().0
+    }
+
+    /// Its name in requests.
+    pub fn name(self) -> &'static str {
+        self.row().1
+    }
+
+    /// XKB key code (evdev + 8). The physical key, whatever the layout puts
+    /// on it: Right Alt is `ISO_Level3_Shift` on most non-US layouts.
+    pub fn code(self) -> u8 {
+        self.row().2
+    }
+
+    /// Key names a user's own binding of this key can use.
+    pub fn keysyms(self) -> &'static [&'static str] {
+        self.row().3
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::all().find(|k| k.name() == name)
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::all().find(|k| k.code() == code)
+    }
+
+    pub fn modifier(self) -> Option<Modifier> {
         match self {
-            RightKey::Control => "Right Ctrl",
-            RightKey::Shift => "Right Shift",
-            RightKey::Option => "Right Alt",
+            HoldKey::RightControl | HoldKey::LeftControl => Some(Modifier::Control),
+            HoldKey::RightShift | HoldKey::LeftShift => Some(Modifier::Shift),
+            HoldKey::RightOption | HoldKey::LeftOption => Some(Modifier::Option),
+            _ => None,
+        }
+    }
+
+    /// A key that is no modifier does something in the application at every
+    /// press, so it has to be taken away from it.
+    pub fn is_modifier(self) -> bool {
+        self.modifier().is_some()
+    }
+
+    pub fn class(self) -> Class {
+        match self {
+            HoldKey::RightControl | HoldKey::RightShift | HoldKey::RightOption => {
+                Class::RightModifier
+            }
+            HoldKey::LeftControl | HoldKey::LeftShift | HoldKey::LeftOption => Class::LeftModifier,
+            HoldKey::F(13..) => Class::FunctionHigh,
+            _ => Class::Function,
         }
     }
 }
 
-pub type Combo = BTreeSet<RightKey>;
+/// Keys held together: one, or two modifiers.
+pub type Combo = BTreeSet<HoldKey>;
 
-/// `right-control`, `right-control+right-shift`, `off` (`None`).
+/// `Right Ctrl`, `Right Ctrl + Right Shift`.
+pub fn label(combo: &Combo) -> String {
+    let all: Vec<&str> = combo.iter().map(|k| k.label()).collect();
+    all.join(" + ")
+}
+
+/// `f8`, `right-control+right-shift`, `off` (`None`). `Err`: a reason for users.
 pub fn parse_combo(name: &str) -> Result<Option<Combo>, String> {
     if name == "off" || name.is_empty() {
         return Ok(None);
     }
-    let mut combo = Combo::new();
-    for part in name.split('+') {
-        let key = RightKey::parse(part).ok_or_else(|| format!("unknown key {part:?}"))?;
-        if !combo.insert(key) {
-            return Err(format!("{part:?} is named twice"));
+    let keys: Vec<Option<HoldKey>> = name.split('+').map(HoldKey::parse).collect();
+    match keys[..] {
+        [Some(key)] => Ok(Some(Combo::from([key]))),
+        [None] => Err(format!("unknown key {name:?}")),
+        [Some(a), Some(b)] if a.is_modifier() && b.is_modifier() => {
+            if a.modifier() == b.modifier() {
+                return Err(
+                    "use two different keys, for example Right Ctrl and Right Shift".into(),
+                );
+            }
+            Ok(Some(Combo::from([a, b])))
         }
+        _ => Err("a hold key is one key, or two modifier keys".into()),
     }
-    if combo.len() > 2 {
-        return Err("more than two keys".into());
-    }
-    Ok(Some(combo))
 }
 
 /// Which keys mean which role.
@@ -90,15 +239,15 @@ impl Roles {
     }
 
     /// Every key that takes part in a role.
-    pub fn keys(&self) -> BTreeSet<RightKey> {
+    pub fn keys(&self) -> BTreeSet<HoldKey> {
         self.0.values().flatten().copied().collect()
     }
 
     /// Every two-key role as `(held first, pressed second)`, both orders.
-    pub fn pairs(&self) -> Vec<(RightKey, RightKey)> {
+    pub fn pairs(&self) -> Vec<(HoldKey, HoldKey)> {
         let mut out = Vec::new();
         for c in self.0.values() {
-            let k: Vec<RightKey> = c.iter().copied().collect();
+            let k: Vec<HoldKey> = c.iter().copied().collect();
             if let [a, b] = k[..] {
                 out.extend([(a, b), (b, a)]);
             }
@@ -126,13 +275,10 @@ pub const MAX_HOLD: Duration = Duration::from_secs(125);
 /// A key edge as a compositor can report it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
-    /// `key` went down; `with`: another hold key's modifier was already down.
-    /// The modifier alone does not tell left from right, so this only counts
-    /// when that right key's own press was seen first.
-    Press {
-        key: RightKey,
-        with: Option<RightKey>,
-    },
+    /// `key` went down; `with`: another hold key, or just its modifier, was
+    /// already down. The modifier alone does not tell left from right, so this
+    /// only counts when a hold key with that modifier was seen going down first.
+    Press { key: HoldKey, with: Option<HoldKey> },
     /// One of the held keys went up (with two held: the first of them).
     Release,
     /// Any other key went down while hold keys are down.
@@ -161,11 +307,13 @@ enum State {
     },
     /// Ends at `until` at the latest.
     Active {
+        held: Combo,
         role: Role,
         until: Instant,
     },
     /// Still held after another key; only its end is left to report.
     Spoiled {
+        held: Combo,
         role: Role,
         until: Instant,
     },
@@ -240,11 +388,15 @@ impl HoldMachine {
         if self.deadline().is_none_or(|at| now < at) {
             return Vec::new();
         }
-        match self.state {
+        match &self.state {
             State::Pending {
-                role: Some(role), ..
+                held,
+                role: Some(role),
+                ..
             } => {
+                let (held, role) = (held.clone(), *role);
                 self.state = State::Active {
+                    held,
                     role,
                     until: now + MAX_HOLD,
                 };
@@ -263,6 +415,11 @@ impl HoldMachine {
         match ev {
             KeyEvent::Release => out.extend(self.reset()),
             KeyEvent::Stray => out.extend(self.stray()),
+            // Keys that are no modifiers never pair. Their release does not get
+            // lost either, so the hold is still on.
+            KeyEvent::Press { key, with } if self.is_foreign(key, with) => {
+                out.extend(self.stray());
+            }
             KeyEvent::Press { key, with: None } => {
                 // Its release was never reported: that hold is over.
                 out.extend(self.reset());
@@ -272,8 +429,9 @@ impl HoldMachine {
                 key,
                 with: Some(first),
             } => match &self.state {
-                State::Pending { held, .. } if *held == Combo::from([first]) => {
-                    out.extend(self.begin(Combo::from([first, key]), now));
+                State::Pending { held, .. } if is_alone(held, first) => {
+                    let both = held.iter().copied().chain([key]).collect();
+                    out.extend(self.begin(both, now));
                 }
                 // A second hold key into a running hold is just another key.
                 State::Active { .. } => out.extend(self.stray()),
@@ -282,6 +440,18 @@ impl HoldMachine {
             },
         }
         out
+    }
+
+    /// Is `key` one that can only be "another key" for the running hold?
+    fn is_foreign(&self, key: HoldKey, with: Option<HoldKey>) -> bool {
+        let held = match &self.state {
+            State::Idle => return false,
+            State::Pending { held, .. }
+            | State::Active { held, .. }
+            | State::Spoiled { held, .. } => held,
+        };
+        let plain = |k: &HoldKey| !k.is_modifier();
+        !held.contains(&key) && (held.iter().any(plain) || with.is_some() && plain(&key))
     }
 
     fn begin(&mut self, held: Combo, now: Instant) -> Vec<Do> {
@@ -298,9 +468,10 @@ impl HoldMachine {
 
     /// Another key: a pending hold never happened, a running one is spoiled.
     fn stray(&mut self) -> Vec<Do> {
-        match self.state {
-            State::Active { role, until } if self.release_after_stray => {
-                self.state = State::Spoiled { role, until };
+        match &self.state {
+            State::Active { held, role, until } if self.release_after_stray => {
+                let (held, role, until) = (held.clone(), *role, *until);
+                self.state = State::Spoiled { held, role, until };
                 vec![Do::Emit(Event::Stray), Do::Unwatch]
             }
             State::Active { .. } => {
@@ -314,6 +485,14 @@ impl HoldMachine {
     }
 }
 
+/// Is `held` one key, namely `key` or the other key with its modifier?
+fn is_alone(held: &Combo, key: HoldKey) -> bool {
+    held.len() == 1
+        && held
+            .iter()
+            .all(|h| *h == key || h.is_modifier() && h.modifier() == key.modifier())
+}
+
 fn up(role: Role) -> Event {
     Event::Hold {
         key: role,
@@ -324,7 +503,9 @@ fn up(role: Role) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use RightKey::{Control, Option as Opt, Shift};
+    use HoldKey::{
+        F, LeftControl, LeftShift, RightControl as Control, RightOption as Opt, RightShift as Shift,
+    };
 
     fn roles(list: &[(Role, &str)]) -> Roles {
         Roles(
@@ -348,11 +529,11 @@ mod tests {
         m
     }
 
-    fn press(key: RightKey) -> KeyEvent {
+    fn press(key: HoldKey) -> KeyEvent {
         KeyEvent::Press { key, with: None }
     }
 
-    fn press_with(first: RightKey, key: RightKey) -> KeyEvent {
+    fn press_with(first: HoldKey, key: HoldKey) -> KeyEvent {
         KeyEvent::Press {
             key,
             with: Some(first),
@@ -380,16 +561,16 @@ mod tests {
             parse_combo("right-control+right-shift"),
             Ok(Some(Combo::from([Control, Shift])))
         );
-        assert!(parse_combo("left-control").is_err());
         assert!(parse_combo("right-shift+right-shift").is_err());
         assert!(parse_combo("right-shift+right-control+right-option").is_err());
         assert_eq!(
-            RightKey::ALL.map(RightKey::code),
-            [105, 62, 108],
-            "Control_R, Shift_R, Right Alt"
+            HoldKey::MODIFIERS.map(HoldKey::code),
+            [105, 62, 108, 37, 50, 64],
+            "Control_R, Shift_R, Right Alt, Control_L, Shift_L, Alt_L"
         );
-        assert_eq!(RightKey::from_code(62), Some(Shift));
-        assert_eq!(RightKey::from_code(37), None);
+        assert_eq!(HoldKey::from_code(62), Some(Shift));
+        assert_eq!(HoldKey::from_code(74), Some(F(8)));
+        assert_eq!(HoldKey::from_code(38), None, "A");
     }
 
     #[test]
@@ -627,5 +808,136 @@ mod tests {
         let r = machine().roles;
         assert_eq!(r.keys(), BTreeSet::from([Control, Shift, Opt]));
         assert_eq!(r.pairs(), vec![(Control, Shift), (Shift, Control)]);
+    }
+
+    #[test]
+    fn every_key_has_its_own_name_and_code() {
+        let all: Vec<HoldKey> = HoldKey::all().collect();
+        assert_eq!(all.len(), 6 + 24 + 4);
+        let codes: BTreeSet<u8> = all.iter().map(|k| k.code()).collect();
+        assert_eq!(codes.len(), all.len());
+        for k in all {
+            assert_eq!(HoldKey::parse(k.name()), Some(k));
+            assert_eq!(parse_combo(k.name()), Ok(Some(Combo::from([k]))));
+            assert!(!k.keysyms().is_empty() && !k.label().is_empty());
+        }
+        assert_eq!(F(8).label(), "F8");
+        assert_eq!((F(1).code(), F(10).code()), (67, 76));
+        assert_eq!((F(13).code(), F(24).code()), (191, 202));
+    }
+
+    #[test]
+    fn classes() {
+        let of = |n: &str| Class::of(&parse_combo(n).unwrap().unwrap()).as_str();
+        for (name, class) in [
+            ("right-option", "right-modifier"),
+            ("left-shift", "left-modifier"),
+            ("left-control+right-shift", "modifier-pair"),
+            ("f8", "function"),
+            ("f12", "function"),
+            ("menu", "function"),
+            ("scroll-lock", "function"),
+            ("f13", "function-high"),
+            ("f24", "function-high"),
+        ] {
+            assert_eq!(of(name), class, "{name}");
+        }
+    }
+
+    #[test]
+    fn names_that_cannot_be_held() {
+        for (name, why) in [
+            ("space", "unknown key \"space\""),
+            ("f25", "unknown key"),
+            ("f0", "unknown key"),
+            ("F8", "unknown key"),
+            ("ctrl+alt+d", "one key, or two modifier keys"),
+            ("f8+f9", "one key, or two modifier keys"),
+            ("right-control+f8", "one key, or two modifier keys"),
+            ("left-control+right-control", "two different keys"),
+        ] {
+            let e = parse_combo(name).unwrap_err();
+            assert!(e.contains(why), "{name}: {e}");
+        }
+    }
+
+    fn own(list: &[(Role, &str)]) -> HoldMachine {
+        let mut m = HoldMachine::new(true);
+        m.set_roles(roles(list));
+        m
+    }
+
+    #[test]
+    fn a_function_key_is_held_like_a_modifier() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut m = own(&[(Role::Dictate, "f8"), (Role::Card, "f9")]);
+        assert_eq!(
+            m.event(press(F(8)), t),
+            vec![Do::Watch(Combo::from([F(8)]))]
+        );
+        assert_eq!(m.event(KeyEvent::Release, t + ms(200)), vec![Do::Unwatch]);
+        m.event(press(F(8)), t);
+        assert_eq!(
+            emitted(m.tick(t + ms(400))),
+            vec![hold(Role::Dictate, true)]
+        );
+        assert_eq!(
+            emitted(m.event(KeyEvent::Release, t + ms(900))),
+            vec![hold(Role::Dictate, false)]
+        );
+    }
+
+    #[test]
+    fn another_hold_key_into_a_function_key_is_another_key() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // With and without the compositor knowing what else is down.
+        for with in [None, Some(F(8))] {
+            let mut m = own(&[(Role::Dictate, "f8"), (Role::Talk, "right-control")]);
+            let other = KeyEvent::Press { key: Control, with };
+            m.event(press(F(8)), t);
+            m.tick(t + ms(400));
+            assert_eq!(emitted(m.event(other, t + ms(500))), vec![Event::Stray]);
+            assert!(
+                m.tick(t + ms(5000)).is_empty(),
+                "the second one never starts"
+            );
+            assert_eq!(
+                emitted(m.event(KeyEvent::Release, t + ms(5001))),
+                vec![hold(Role::Dictate, false)]
+            );
+            // Before the delay: nothing happened at all.
+            m.event(press(F(8)), t + ms(6000));
+            assert!(emitted(m.event(other, t + ms(6050))).is_empty());
+            assert!(m.tick(t + ms(9000)).is_empty());
+        }
+        // A function key into a modifier.
+        let mut m = own(&[(Role::Dictate, "right-control"), (Role::Card, "f8")]);
+        m.event(press(Control), t);
+        m.tick(t + ms(400));
+        let d = m.event(press_with(Control, F(8)), t + ms(500));
+        assert_eq!(emitted(d), vec![Event::Stray]);
+    }
+
+    #[test]
+    fn left_keys_and_mixed_pairs() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut m = own(&[
+            (Role::Dictate, "left-control"),
+            (Role::Talk, "left-control+right-shift"),
+        ]);
+        // A compositor that only knows "Ctrl is down" names the right key.
+        for first in [LeftControl, Control] {
+            m.event(press(LeftControl), t);
+            m.event(press_with(first, Shift), t + ms(50));
+            assert_eq!(emitted(m.tick(t + ms(300))), vec![hold(Role::Talk, true)]);
+            m.event(KeyEvent::Release, t + ms(400));
+        }
+        // Another Shift is not that pair.
+        m.event(press(LeftControl), t);
+        m.event(press_with(LeftControl, LeftShift), t + ms(50));
+        assert!(m.tick(t + ms(900)).is_empty());
     }
 }

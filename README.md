@@ -142,7 +142,7 @@ instead (one object per line, see their sections).
 | `abort-watch` | Long-running Escape watcher (optional contract addition, sway and Hyprland): JSON lines on stdout, `suspend` / `resume` on stdin |
 | `overlay` | Long-running Computer Use edge indicator + drawn cursor on a click-through layer surface (optional contract addition, any compositor with wlr-layer-shell): JSON lines both ways |
 | `ax-focused [--pid P] [--title T]` | The element with keyboard focus (AT-SPI): role, selection, caret, whether it takes text; always exit 0 |
-| `quick-write` | Long-running desktop side of Quick write (hold keys, focused field, clipboard, paste, card placement; optional contract addition, sway and Hyprland): JSON lines both ways |
+| `quick-write` | Long-running desktop side of Quick write (hold keys, focused field, clipboard, paste, card placement; optional contract addition, sway, Hyprland, Umbriel, Wayfire and niri): JSON lines both ways |
 
 ```sh
 wlroots-bridge doctor
@@ -217,8 +217,8 @@ bridge). Anything else stays an occluder. This only ever removes one cut, so it
 cannot widen what is kept or reveal a non-kept window. Details:
 [DESIGN.md](DESIGN.md#the-callers-own-overlay).
 
-Tests: `tests/overlay_sway.rs` (real headless sway; skipped without `sway` /
-`foot`, fails instead with `WLROOTS_BRIDGE_REQUIRE_SWAY=1`, as in CI).
+Tests: `tests/overlay_sway.rs` (real headless sway; needs `sway` and
+`foot`, so it is ignored unless asked for: `cargo test --test overlay_sway -- --ignored`).
 
 ## Escape abort (`abort-watch`, optional contract addition)
 
@@ -262,8 +262,8 @@ with `keyboard_grouping none` in the configuration; `false` on Hyprland 0.55+;
 Details and limits: [DESIGN.md](DESIGN.md#abort-watch-contract-v2).
 
 Tests: `tests/abort_mock.rs` (mock sway and Hyprland sockets, no compositor)
-and `tests/abort_sway.rs` (real nested headless sway; skipped without `sway`,
-fails instead with `WLROOTS_BRIDGE_REQUIRE_SWAY=1`, as in CI).
+and `tests/abort_sway.rs` (real nested headless sway; ignored unless asked
+for: `cargo test --test abort_sway -- --ignored`).
 
 ## Quick write (`quick-write`, optional contract addition)
 
@@ -280,9 +280,55 @@ on Wayland. One process per app run; protocol 1, JSON lines,
 | Take Escape / Return / Tab / page keys for the card | yes | yes |
 | Clipboard without focus (data-control) | yes | yes |
 | Card without focus, bottom centre, focus on request | yes; not above a fullscreen app | yes, also above a fullscreen app |
-| Session lock (`locked`) | for swaylock, gtklock and waylock; ends a running hold | yes; ends a running hold |
+| Session lock (`locked`) | for swaylock, gtklock, waylock and hyprlock; ends a running hold | yes; ends a running hold |
 
-Anything else (niri, river, other Hyprland versions) gets one `unavailable` line with the reason and exit 0.
+| | Umbriel (measured on 1.1.0 and on main of 2026-12-22) | Wayfire (0.10+, measured on 0.10.1 and 0.11.0) | niri (newer than 26.04, measured on its development branch, c8c137d) |
+|---|---|---|---|
+| Hold Right Ctrl / Right Shift / Right Alt (and pairs) | yes; the app gets the modifier (Right Ctrl + C copies), not the key press itself | as on Umbriel; no pairs with Right Alt | yes; the app still gets the key |
+| Another key ends the hold (`stray`) | keys and the wheel; mouse buttons are not seen | keys and mouse buttons, not while the mouse is moving | keys; mouse buttons, media keys and the user's own key combinations are not seen |
+| End of the hold after a stray | at the real release | at the real release | at the real release |
+| Take Escape / Return / Tab / page keys for the card | yes, except while AltGr is down | yes, except while AltGr is down | yes |
+| Clipboard without focus (data-control) | yes | yes | yes |
+| Card without focus, bottom centre, focus on request | yes, also above a fullscreen app; always on the pointer's screen | yes, also above a fullscreen app; it has the focus for a moment when it appears | yes; not above a fullscreen app |
+| Session lock (`locked`) | for swaylock, gtklock, waylock and hyprlock; any locker through logind's `LockedHint`, which Umbriel sets after 1.1.0; ends a running hold | for swaylock, gtklock, waylock and hyprlock; no hold starts and nothing is pasted under any locker | for swaylock, gtklock, waylock and hyprlock, and what logind says; ends a running hold |
+| The user has to | nothing | turn on the plugins `ipc`, `ipc-rules`, `command` and `wm-actions` | add one line to the configuration (below) |
+
+Other hold keys (`caps.holdKeys.classes` says which exist and what they cost).
+`shared`: apps still get the key. `alone-taken`: they get it as a modifier, not its
+press on its own. `taken`: they do not get it while it is a hold key, except
+together with Ctrl, Shift, Alt or Super.
+
+| `classes` key | Keys | sway, Hyprland | niri | Umbriel | Wayfire |
+|---|---|---|---|---|---|
+| `right-modifier` | Right Ctrl, Right Shift, Right Alt | shared | shared | alone-taken | alone-taken |
+| `left-modifier` | Left Ctrl, Left Shift, Left Alt | shared | shared | alone-taken | alone-taken |
+| `modifier-pair` | two different ones of these | shared | shared | alone-taken | alone-taken, not with Right Alt |
+| `function` | F1 to F12, Pause, Scroll Lock, Insert, Menu | taken | taken | taken | taken from 0.11 on |
+| `function-high` | F13 to F24 | taken | taken, if the keymap has that symbol on one key only | no | taken from 0.11 on |
+
+With an `hyprland.conf`: when the user binds such a `taken` key with `hyprctl keyword`
+while Quick write has it, the helper gives it up (`owned`), but its own bind stays in
+Hyprland. That key then reaches no app, also after the helper has ended, until the
+configuration is reloaded.
+
+Names in `set-keys`: `right-control`, `right-shift`, `right-option`, `left-control`,
+`left-shift`, `left-option`, `f1` to `f24`, `pause`, `scroll-lock`, `insert`, `menu`,
+two modifiers with `+`, and `off`.
+
+Anything else (river, niri up to 26.04, other Hyprland versions) gets one `unavailable` line with the reason and exit 0.
+
+Which compositor it is, when the environment names more than one (a compositor
+started from another one's terminal passes the variables on):
+
+1. Umbriel, niri, Wayfire (in this order) when `UMBRIEL_SOCKET`, `NIRI_SOCKET` or
+   `WAYFIRE_SOCKET` names a socket of this very `WAYLAND_DISPLAY` that answers;
+2. sway when `SWAYSOCK` answers, then Hyprland (`HYPRLAND_INSTANCE_SIGNATURE`);
+3. niri for any other `NIRI_SOCKET`, then Wayfire for `WAYFIRE_SOCKET`,
+   `WAYFIRE_CONFIG_FILE` or `XDG_CURRENT_DESKTOP`.
+
+While a Wayfire plugin is missing, the `unavailable` line (and `doctor`) carries
+`setup` with the step `wayfire-plugins` and a command; Wayfire loads plugins without
+a new login. The process has ended then: start it again to look again.
 
 - After `ready` the process has only looked. `{"op":"activate"}` takes the
   accessibility lease (`--ax-lease`; a hold turns the switch on again when another
@@ -290,10 +336,18 @@ Anything else (niri, river, other Hyprland versions) gets one `unavailable` line
   `{"op":"deactivate"}` gives everything back. Before that only `probe` and
   `recheck` work. An app that only wants to know what is possible changes nothing.
 - Keys the user bound in the compositor's configuration are refused
-  (`set-keys` -> `refused`), never taken over.
+  (`set-keys` -> `refused`), never taken over. `detail` has the same per role for
+  programs: `{"code": "owned" | "no-release" | "unsupported" | "same-key" |
+  "not-on-keyboard", "owner"?}` for a refused role (none when it may work next
+  time), `{"cost": "shared" | "alone-taken" | "taken"}` for a bound one. An
+  unknown key name refuses its role only.
+- `{"op":"pause-keys","on":true}` lets go of all hold keys and taken keys, so that
+  the app can record a new one. It ends with `on: false`, with `set-keys`, or after
+  60 s. A running hold ends. It does nothing before `activate`.
 - Limits that apply on this machine are in `ready.caps.notes`, steps only the
   user can do in `ready.caps.setup` (sway with `keyboard_grouping none`; sway when the
-  list of our release binds got lost: `sway-reload`);
+  list of our release binds got lost: `sway-reload`; Umbriel when it refuses the
+  card's window rule: `umbriel-window-rules`; niri: `niri-include`, see below);
   `{"op":"recheck"}` looks again. `{"op":"setup-run","step":"<id>"}` is refused
   for every step here: all are changes in the user's own configuration.
 - Taken keys go back to the apps when the app has not asked for them for 30 s
@@ -302,8 +356,8 @@ Anything else (niri, river, other Hyprland versions) gets one `unavailable` line
   it: there clicks pass through the card otherwise. sway ignores it.
 - Everything added to the compositor is removed on stdin EOF, `quit`, SIGTERM /
   SIGINT / SIGHUP, the end of `--own-pid` and a panic. A small guard process does
-  the same after a SIGKILL. Exceptions, gone after a reload: neither compositor
-  can remove window rules at run time (ours match only the card), and sway keeps
+  the same after a SIGKILL. Exceptions, gone after a reload: sway and Hyprland
+  cannot remove window rules at run time (ours match only the card), and sway keeps
   the release binds of the hold keys (they take nothing from anyone; removing one
   while its key is down crashes sway).
 - A closed stdout or stderr ends the process like stdin EOF.
@@ -311,15 +365,32 @@ Anything else (niri, river, other Hyprland versions) gets one `unavailable` line
   Hyprland did not take the keys (`keys: "none"`, the reason in `notes`).
 - `paste` is not done later than 2.5 s after the request was read; the answer is
   then `{"pasted":false,"reason":"it took too long"}`. Every `pasted:false` has a
-  short `reason`, also when the V key of the keyboard layout is not known.
+  short `reason`, also when the V key of the keyboard layout is not known. Right
+  before the keys the focused field, the lock and the focused window are looked at
+  once more, in this order: nothing is pasted into a password field.
 - `doctor` reports `quickWrite: {available, desktop, reason, keys, stray,
   swallow, clipboard, hud, hudOverFullscreen, stale, notes, setup}`.
+- `WLROOTS_BRIDGE_TEST_QW_PATIENT=1` (tests, debug builds only) waits longer for
+  the compositor, for mocks on a busy machine.
 - `WLROOTS_BRIDGE_TEST_QW_UNSCOPED=1` (tests, Hyprland) binds virtual keyboards
   too, so `hold-key --key Control_R` can drive a hold. Any other value is off;
   `doctor` shows `testUnscoped: true` when it is on.
 
-Tests: `tests/quick_write_mock.rs` and `tests/quick_write_hypr_mock.rs` (mock
-compositor sockets). Details:
+**niri** takes key bindings and window rules from its configuration files only. The
+user adds one line at the end of `~/.config/niri/config.kdl`, with their own
+runtime directory (the `niri-include` step has the exact line and a command):
+
+```kdl
+include optional=true "/run/user/1000/claude-quick-write/niri.kdl"
+```
+
+`quick-write` writes that file while it is active and empties it at the end; the
+user's own files are only read. Until the line is there `caps` says `keys: "none"`
+and `hud: "none"`. The bindings start `wlroots-bridge quick-write-signal`, an
+internal command that tells the running `quick-write` about a key.
+
+Tests: `tests/quick_write_mock.rs` (sway) and `tests/quick_write_{hypr,umbriel,wayfire,niri}_mock.rs`
+(mock compositor sockets), `tests/quick_write_detect.rs` (which compositor). Details:
 [DESIGN.md](DESIGN.md#quick-write-optional-contract-addition).
 
 ## Bundling into claude-desktop-extra

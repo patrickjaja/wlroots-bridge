@@ -42,6 +42,9 @@ fn main() -> ExitCode {
     if let Command::QuickWrite(args) = &cli.command {
         return quick_write::run(args);
     }
+    if let Command::QuickWriteSignal { words } = &cli.command {
+        return quick_write::signal(words);
+    }
     // ax-features is a static list: no compositor, D-Bus or session.
     if matches!(cli.command, Command::AxFeatures) {
         println!("{}", cu_atspi::features_json());
@@ -61,7 +64,10 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::AbortWatch | Command::Overlay | Command::QuickWrite(_) => {
+        Command::AbortWatch
+        | Command::Overlay
+        | Command::QuickWrite(_)
+        | Command::QuickWriteSignal { .. } => {
             unreachable!("handled in main")
         }
         // Session lifecycle is a no-op on wlroots-Wayland: the virtual-input and

@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use common::{TempDir, Watcher, wait_for};
 use serde_json::{Value, json};
 
-const T: Duration = Duration::from_secs(6);
+/// Long: a busy machine must not fail a test.
+const T: Duration = Duration::from_secs(30);
 const KBD: &str = "1:1:kbd";
 const HOLDS: &str = r#"{"id":1,"op":"set-keys","talk":"right-control+right-shift","card":"off","dictate":"right-control"}"#;
 
@@ -136,6 +137,8 @@ struct MockSway {
     rt: TempDir,
     state: Arc<Mutex<State>>,
     subs: Arc<Mutex<Vec<UnixStream>>>,
+    /// A variable for the helper.
+    limits: &'static str,
 }
 
 fn read_msg(c: &mut UnixStream) -> Option<(u32, String)> {
@@ -149,12 +152,16 @@ fn read_msg(c: &mut UnixStream) -> Option<(u32, String)> {
 }
 
 fn write_msg(c: &mut UnixStream, ty: u32, v: &Value) {
+    let _ = c.write_all(&message(ty, v));
+}
+
+fn message(ty: u32, v: &Value) -> Vec<u8> {
     let body = v.to_string();
     let mut m = b"i3-ipc".to_vec();
     m.extend_from_slice(&(body.len() as u32).to_ne_bytes());
     m.extend_from_slice(&ty.to_ne_bytes());
     m.extend_from_slice(body.as_bytes());
-    let _ = c.write_all(&m);
+    m
 }
 
 fn serve(mut c: UnixStream, state: &Mutex<State>, subs: &Mutex<Vec<UnixStream>>) {
@@ -221,7 +228,12 @@ impl MockSway {
                 std::thread::spawn(move || serve(c, &st, &su));
             }
         });
-        Self { rt, state, subs }
+        Self {
+            rt,
+            state,
+            subs,
+            limits: "WLROOTS_BRIDGE_TEST_QW_PATIENT",
+        }
     }
 
     fn child(&self) -> Child {
@@ -264,8 +276,17 @@ impl MockSway {
                 ("XDG_RUNTIME_DIR", &rt),
                 ("SWAYSOCK", &sock),
                 ("DBUS_SESSION_BUS_ADDRESS", &format!("unix:path={rt}/bus")),
+                // The limits of the helper itself are for a compositor that
+                // hangs, not for a test on a busy machine.
+                (self.limits, "1"),
             ],
         )
+    }
+
+    /// The real limits, for a test of one.
+    fn short_limits(mut self) -> Self {
+        self.limits = "SHORT_LIMITS";
+        self
     }
 
     fn event(&self, ty: u32, v: &Value) {
@@ -277,6 +298,18 @@ impl MockSway {
     /// The bind with this `nop` text runs.
     fn bind_runs(&self, tag: &str) {
         self.event(5, &json!({"change": "run", "binding": {"command": tag}}));
+    }
+
+    /// The binds of one key press: sway sends them together.
+    fn one_key(&self, tags: &[&str]) {
+        let mut all = Vec::new();
+        for tag in tags {
+            let v = json!({"change": "run", "binding": {"command": tag}});
+            all.extend(message(0x8000_0000 | 5, &v));
+        }
+        for c in self.subs.lock().unwrap().iter_mut() {
+            let _ = c.write_all(&all);
+        }
     }
 
     fn press(&self, combo: &str) {
@@ -368,6 +401,12 @@ struct Child {
     w: Watcher,
 }
 
+fn key_line(v: &Value) -> Option<String> {
+    let is_key = ["hold", "stray", "swallowed"].iter().any(|e| v["ev"] == *e);
+    let what = v["key"].as_str().or(v["vk"].as_str()).unwrap_or("stray");
+    is_key.then(|| format!("{what} {}", v["down"]))
+}
+
 impl Child {
     fn until(&self, want: impl Fn(&Value) -> bool) -> Value {
         let end = Instant::now() + T;
@@ -394,15 +433,30 @@ impl Child {
         self.ask(&format!(r#"{{"id":2,"op":"swallow","keys":[{keys}]}}"#))
     }
 
+    /// Exactly these come next, however long that takes, and nothing with them.
+    #[track_caller]
+    fn lines(&self, want: &[&str]) {
+        let end = Instant::now() + T;
+        let (mut got, mut others) = (Vec::new(), Vec::new());
+        while got.len() < want.len() && Instant::now() < end {
+            if let Some(v) = self.w.next(MS(100)) {
+                match key_line(&v) {
+                    Some(l) => got.push(l),
+                    None => others.push(v),
+                }
+            }
+        }
+        got.extend(self.key_lines(MS(30)));
+        let said = self.w.stderr_text();
+        assert_eq!(got, want, "{others:?} stderr:\n{said}");
+    }
+
     /// `hold`, `stray` and `swallowed` lines within `d`.
     fn key_lines(&self, d: Duration) -> Vec<String> {
         let end = Instant::now() + d;
         let mut out = Vec::new();
         while let Some(v) = self.w.next(end.saturating_duration_since(Instant::now())) {
-            if ["hold", "stray", "swallowed"].iter().any(|e| v["ev"] == *e) {
-                let what = v["key"].as_str().or(v["vk"].as_str()).unwrap_or("stray");
-                out.push(format!("{what} {}", v["down"]));
-            }
+            out.extend(key_line(&v));
         }
         out
     }
@@ -426,10 +480,10 @@ fn a_hold_and_a_clean_exit() {
     let mut c = m.child();
     c.set_keys();
     m.press("105");
-    assert_eq!(c.key_lines(MS(600)), ["dictate true"]);
+    c.lines(&["dictate true"]);
     assert!(m.state.lock().unwrap().watching() > 200);
     m.release("105");
-    assert_eq!(c.key_lines(MS(200)), ["dictate false"]);
+    c.lines(&["dictate false"]);
     let t = Instant::now();
     c.eof();
     assert!(t.elapsed() < MS(1500), "the exit does not wait for keys");
@@ -513,7 +567,7 @@ fn each_profile_brings_back_its_own_after_a_reload() {
     // Each reports and gives back only what it asked for.
     m.bind_runs("nop claude-qw sd tab");
     assert!(a.key_lines(MS(200)).is_empty());
-    assert_eq!(b.key_lines(MS(200)), ["tab true", "tab false"]);
+    b.lines(&["tab true", "tab false"]);
     b.eof();
     assert_eq!(m.presses(), ["105", "62", "Ctrl+62", "Shift+105", "Escape"]);
     a.eof();
@@ -548,7 +602,7 @@ fn starts_and_ends_at_the_same_time() {
     assert_eq!(m.presses(), ["105", "62", "Ctrl+62", "Shift+105"], "kept");
     assert_eq!(m.state.lock().unwrap().added_releases, 4, "each once");
     m.press("105");
-    assert_eq!(keeps.key_lines(MS(600)), ["dictate true"]);
+    keeps.lines(&["dictate true"]);
     m.release("105");
     keeps.eof();
     m.all_clean();
@@ -572,12 +626,8 @@ fn a_taken_key_is_taken_from_a_hold_too() {
     assert_eq!(c.swallow(r#""escape","tab""#)["ok"], true);
     assert!(has("Escape", "escape") && has("Ctrl+Escape", "escape"));
     assert!(!has("Ctrl+Tab", "tab"), "sway runs the user's");
-    m.bind_runs("nop claude-qw stray");
-    m.bind_runs("nop claude-qw sd escape");
-    assert_eq!(
-        c.key_lines(MS(300)),
-        ["stray null", "dictate false", "escape true", "escape false"]
-    );
+    m.one_key(&["nop claude-qw stray", "nop claude-qw sd escape"]);
+    c.lines(&["stray null", "dictate false", "escape true", "escape false"]);
     m.release("105");
     assert!(wait_for(T, || !has("Ctrl+Escape", "escape")));
     assert!(has("Escape", "escape"));
@@ -585,16 +635,22 @@ fn a_taken_key_is_taken_from_a_hold_too() {
     // Asked for before it. Ctrl+Return stays when it is wanted itself.
     c.swallow(r#""return","ctrl-return""#);
     for (hold, vk) in [(false, "ctrl-return"), (true, "return")] {
+        // Nobody is that quick: within 50 ms it would be the key of before.
+        std::thread::sleep(MS(100));
         m.press("105");
         if hold {
             c.until(|v| v["ev"] == "hold");
         }
-        m.bind_runs("nop claude-qw stray");
-        m.bind_runs("nop claude-qw sd ctrl-return");
+        m.one_key(&["nop claude-qw stray", "nop claude-qw sd ctrl-return"]);
         m.release("105");
-        let got: Vec<String> = c.key_lines(MS(300));
-        let want = [format!("{vk} true"), format!("{vk} false")];
-        assert_eq!(got[got.len() - 2..], want, "{got:?}");
+        let taken = [format!("{vk} true"), format!("{vk} false")];
+        let mut want = if hold {
+            vec!["stray null", "dictate false"]
+        } else {
+            Vec::new()
+        };
+        want.extend(taken.iter().map(String::as_str));
+        c.lines(&want);
         assert!(has("Ctrl+Return", "ctrl-return"));
     }
     c.swallow(r#""return""#);
@@ -652,7 +708,7 @@ fn a_lost_list_of_release_binds() {
             // One that has its keys goes on, and can still take others.
             if running {
                 m.press("105");
-                assert_eq!(c.key_lines(MS(600)), ["dictate true"]);
+                c.lines(&["dictate true"]);
                 m.release("105");
                 assert_eq!(c.swallow(r#""return""#)["ok"], true);
             }
@@ -801,7 +857,7 @@ fn a_taken_key_never_has_a_release_bind() {
     c.swallow(r#""return""#);
     for _ in 0..2 {
         m.bind_runs("nop claude-qw sd return");
-        assert_eq!(c.key_lines(MS(200)), ["return true", "return false"]);
+        c.lines(&["return true", "return false"]);
     }
     c.eof();
     m.all_clean();
@@ -844,7 +900,7 @@ fn lost_unbinds_at_the_exit() {
 
 #[test]
 fn a_held_lock_at_the_exit() {
-    let m = MockSway::start("");
+    let m = MockSway::start("").short_limits();
     let mut c = m.child();
     c.swallow(r#""escape","return""#);
     let lock = std::fs::File::open(m.instance().unwrap().join(".lock")).unwrap();
@@ -853,6 +909,23 @@ fn a_held_lock_at_the_exit() {
     assert_eq!(m.records().len(), 1);
     std::thread::sleep(MS(600));
     drop(lock);
+    m.all_clean();
+}
+
+/// Another profile is busy with the keys for longer than anybody waits.
+#[test]
+fn keys_refused_for_a_busy_lock_come_later() {
+    let m = MockSway::start("").short_limits();
+    let mut c = m.child();
+    let lock = std::fs::File::open(m.instance().unwrap().join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let r = c.ask(r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"off","card":"off"}"#);
+    let why = r["result"]["refused"]["dictate"].as_str().unwrap();
+    assert!(why.contains("busy"), "{r}");
+    drop(lock);
+    let v = c.until(|v| v["ev"] == "caps");
+    assert_eq!(v["keys"]["bound"], json!(["dictate"]), "{v}");
+    c.eof();
     m.all_clean();
 }
 
@@ -885,7 +958,7 @@ fn an_add_without_an_answer_counts_as_there() {
 
 #[test]
 fn no_hold_without_a_working_watch() {
-    let m = MockSway::start("");
+    let m = MockSway::start("").short_limits();
     let mut c = m.child();
     c.set_keys();
     for f in [Fault::Refuse, Fault::Drop, Fault::Slow(MS(300))] {
@@ -903,7 +976,7 @@ fn no_hold_without_a_working_watch() {
     }
     assert!(wait_for(T, || m.state.lock().unwrap().watching() == 0));
     m.press("105");
-    assert_eq!(c.key_lines(MS(600)), ["dictate true"], "works again");
+    c.lines(&["dictate true"]);
 }
 
 #[test]
@@ -914,7 +987,7 @@ fn a_bind_of_the_user_ends_a_hold() {
     m.press("105");
     c.until(|v| v["ev"] == "hold");
     m.bind_runs("exec something");
-    assert_eq!(c.key_lines(MS(300)), ["stray null", "dictate false"]);
+    c.lines(&["stray null", "dictate false"]);
 }
 
 #[test]
@@ -937,7 +1010,7 @@ fn swallowed_keys_reach_only_who_asked() {
     let mut kids = [m.child(), m.child()];
     kids[0].swallow(r#""escape""#);
     m.bind_runs("nop claude-qw sd escape");
-    assert_eq!(kids[0].key_lines(MS(300)), ["escape true", "escape false"]);
+    kids[0].lines(&["escape true", "escape false"]);
     assert!(kids[1].key_lines(MS(300)).is_empty());
 }
 
@@ -995,9 +1068,9 @@ fn killed_during_a_hold() {
         // The next one uses the bind that is still there.
         m.release("105");
         m.press("105");
-        assert_eq!(next.key_lines(MS(600)), ["dictate true"]);
+        next.lines(&["dictate true"]);
         m.release("105");
-        assert_eq!(next.key_lines(MS(200)), ["dictate false"]);
+        next.lines(&["dictate false"]);
         next.eof();
         m.inert(&["105^", "62^", "Ctrl+62^", "Shift+105^"]);
     }
@@ -1072,7 +1145,10 @@ fn a_passive_child_changes_nothing() {
     m.state.lock().unwrap().config.clear();
     let r = c.ask(r#"{"id":3,"op":"recheck"}"#);
     assert_eq!(r["result"]["caps"]["setup"], json!([]), "looked again");
-    assert_eq!(r["result"]["keys"], json!({"bound": [], "refused": {}}));
+    assert_eq!(
+        r["result"]["keys"],
+        json!({"bound": [], "detail": {}, "refused": {}})
+    );
     assert_eq!(c.ask(DEACTIVATE)["ok"], true);
     std::thread::sleep(MS(1500));
     assert!(bus.accept().is_err(), "D-Bus was used");
@@ -1109,7 +1185,7 @@ fn deactivate_and_activate_again() {
     std::thread::sleep(MS(1800));
     assert_eq!(m.ours(), all, "the old guard leaves the new binds alone");
     m.press("105");
-    assert_eq!(c.key_lines(MS(600)), ["dictate true"]);
+    c.lines(&["dictate true"]);
     m.release("105");
     c.until(|v| v["ev"] == "hold");
     assert_eq!(c.ask(DEACTIVATE)["ok"], true);
@@ -1190,24 +1266,58 @@ fn a_failed_reload_is_done_later() {
     m.fault(None);
     assert!(wait_for(T, || m.ours() == before), "{:?}", m.ours());
     m.press("105");
-    assert_eq!(c.key_lines(MS(900)), ["dictate true"]);
+    c.lines(&["dictate true"]);
+}
+
+/// A program called like a locker; nothing on this machine is locked.
+fn lock(m: &MockSway) -> std::process::Child {
+    let fake = m.rt.path().join("waylock");
+    std::fs::copy("/usr/bin/sleep", &fake).unwrap();
+    std::process::Command::new(&fake)
+        .arg("30")
+        .env("SWAYSOCK", m.rt.path().join("sway.sock"))
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn a_lock_without_a_hold() {
+    // sway does not tell: it is looked for while Quick write is in use, which
+    // goes on after the key is up (the text is cleaned up, a card is shown).
+    const SHOW: &str = r#"{"id":3,"op":"hud","action":"show"}"#;
+    const HIDE: &str = r#"{"id":3,"op":"hud","action":"hide"}"#;
+    const OFF: &str = r#"{"id":2,"op":"swallow-off"}"#;
+    for (begin, end) in [
+        (r#"{"id":2,"op":"swallow","keys":["escape"]}"#, OFF),
+        (SHOW, HIDE),
+    ] {
+        let m = MockSway::start("");
+        let mut c = m.child();
+        let locked = |v: &Value| v["ev"] == "locked";
+        let mut locker = lock(&m);
+        let idle = Instant::now() + MS(4000);
+        while let Some(v) = c.w.next(idle.saturating_duration_since(Instant::now())) {
+            assert!(!locked(&v), "nobody asked while nothing goes on: {v}");
+        }
+        assert_eq!(c.ask(begin)["ok"], true);
+        assert_eq!(c.until(locked)["locked"], true, "{begin}");
+        // Its end is news also when nothing goes on any more.
+        c.ask(end);
+        locker.kill().unwrap();
+        locker.wait().unwrap();
+        assert_eq!(c.until(locked)["locked"], false, "{begin}");
+        c.eof();
+    }
 }
 
 #[test]
 fn a_lock_ends_a_hold() {
-    // A program called like a locker; nothing on this machine is locked.
     let m = MockSway::start("");
     let mut c = m.child();
     c.set_keys();
     m.press("105");
     c.until(|v| v["ev"] == "hold");
-    let fake = m.rt.path().join("waylock");
-    std::fs::copy("/usr/bin/sleep", &fake).unwrap();
-    let mut locker = std::process::Command::new(&fake)
-        .arg("30")
-        .env("SWAYSOCK", m.rt.path().join("sway.sock"))
-        .spawn()
-        .unwrap();
+    let mut locker = lock(&m);
     let v = c.until(|v| v["ev"] == "hold");
     assert_eq!(v["down"], false);
     assert_eq!(c.until(|v| v["ev"] == "locked")["locked"], true);
@@ -1235,6 +1345,32 @@ fn guard_killed_too() {
         assert!(wait_for(MS(8000), || m.presses().is_empty()));
         drop((other, next));
     }
+}
+
+/// Whoever cleans up after a profile that was killed together with its guard keeps
+/// its own keys.
+#[test]
+fn cleaning_up_after_another_profile() {
+    let m = MockSway::start("");
+    let (mut a, mut b) = (m.child(), m.profile("com.anthropic.Claude-b"));
+    for c in [&mut a, &mut b] {
+        c.ask(r#"{"id":1,"op":"set-keys","dictate":"right-control","talk":"off","card":"f8"}"#);
+        c.swallow(r#""return""#);
+    }
+    a.swallow(r#""return","tab""#);
+    let guard = m.guard_of(a.w.child.id());
+    // SAFETY: the guard of our own child.
+    unsafe { libc::kill(guard as libc::pid_t, libc::SIGKILL) };
+    a.kill();
+    assert!(wait_for(MS(8000), || m.records().len() == 1), "cleaned up");
+    let mut left = m.presses();
+    left.sort();
+    assert_eq!(left, ["105", "74", "74", "Return"]);
+    m.press("105");
+    b.until(|v| v["ev"] == "hold");
+    m.release("105");
+    b.eof();
+    m.all_clean();
 }
 
 #[test]
@@ -1324,7 +1460,7 @@ fn keyboard_grouping_none_is_a_step_for_the_user() {
     assert_eq!(done["result"]["caps"]["setup"], json!([]));
     assert_eq!(done["result"]["keys"]["bound"], json!(["dictate", "talk"]));
     m.press("105");
-    assert_eq!(c.key_lines(MS(600)), ["dictate true"]);
+    c.lines(&["dictate true"]);
 }
 
 #[test]
@@ -1351,4 +1487,172 @@ fn unavailable_line() {
     assert!(v["reason"].as_str().unwrap().contains("niri"), "{v}");
     assert!(w.wait(T).success());
     assert!(w.stderr_text().contains("--from-the-future"));
+}
+
+#[test]
+fn a_function_key_as_hold_key() {
+    let m = MockSway::start("bindsym F9 exec user\n");
+    let mut c = m.child();
+    let r = c.ask(r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"left-control","card":"f9"}"#);
+    let r = &r["result"];
+    assert_eq!(r["bound"], json!(["dictate", "talk"]), "{r}");
+    let why =
+        "F9 is already used by your sway configuration (config, line 1: bindsym F9 exec user)";
+    assert_eq!(r["refused"], json!({ "card": why }));
+    assert_eq!(
+        r["detail"],
+        json!({
+            "dictate": {"cost": "taken"},
+            "talk": {"cost": "shared"},
+            "card": {"code": "owned", "owner": "sway: config, line 1: bindsym F9 exec user"},
+        })
+    );
+    // Twice for F8: reported by its keyboard, and taken from applications.
+    let binds = |combo: &str| {
+        let st = m.state.lock().unwrap();
+        let of = st.binds.iter().filter(|(k, _)| k.2 == combo);
+        of.map(|(_, run)| run.clone()).collect::<Vec<_>>()
+    };
+    let both = |all: Vec<String>| {
+        ["take 74", "down 74", "up 74"]
+            .iter()
+            .all(|t| all.iter().any(|run| run.ends_with(t)))
+    };
+    assert!(both(binds("74")), "{:?}", binds("74"));
+    assert_eq!(binds("37").len(), 2);
+    m.bind_runs("nop claude-qw take 74");
+    m.press("74");
+    c.lines(&["dictate true"]);
+    m.release("74");
+    c.lines(&["dictate false"]);
+    // A letter, without a modifier.
+    m.press("74");
+    c.lines(&["dictate true"]);
+    assert_eq!(binds("54"), ["nop claude-qw stray"]);
+    m.bind_runs("nop claude-qw stray");
+    c.lines(&["stray null", "dictate false"]);
+    // Another hold key.
+    m.press("74");
+    c.until(|v| v["ev"] == "hold");
+    m.press("37");
+    c.lines(&["stray null", "dictate false"]);
+    // A kill gives F8 back to the applications.
+    c.kill();
+    m.all_clean();
+    m.inert(&["37^", "74^"]);
+}
+
+/// The user gives a hold key up, or takes one, and reloads.
+#[test]
+fn a_reload_changes_whose_key_it_is() {
+    let m = MockSway::start("bindsym F9 exec user\n");
+    let mut c = m.child();
+    let keys = r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"f9","card":"nope"}"#;
+    assert_eq!(c.ask(keys)["result"]["bound"], json!(["dictate"]));
+    let reload = |config: &str| {
+        {
+            let mut st = m.state.lock().unwrap();
+            st.binds.clear();
+            st.config = config.into();
+        }
+        m.event(0, &json!({"change": "reload"}));
+    };
+    reload("");
+    let v = c.until(|v| v["ev"] == "caps");
+    assert_eq!(v["keys"]["bound"], json!(["dictate", "talk"]), "{v}");
+    let card = &v["keys"]["detail"]["card"];
+    assert_eq!(card, &json!({"code": "unsupported"}), "never asked for");
+    m.press("75");
+    assert_eq!(c.until(|v| v["ev"] == "hold")["key"], "talk");
+    m.release("75");
+    c.until(|v| v["ev"] == "hold");
+    reload("bindsym F8 exec user\n");
+    let v = c.until(|v| v["ev"] == "caps");
+    assert_eq!(v["keys"]["bound"], json!(["talk"]), "{v}");
+    assert_eq!(v["keys"]["detail"]["dictate"]["code"], "owned");
+}
+
+#[test]
+fn keys_that_are_none() {
+    let m = MockSway::start("");
+    let mut c = m.child();
+    let r = c.ask(r#"{"id":1,"op":"set-keys","dictate":"ctrl+alt+d","talk":"nope","card":"f13"}"#);
+    let r = &r["result"];
+    assert_eq!(r["bound"], json!(["card"]));
+    let d = &r["detail"];
+    assert_eq!(
+        (&d["dictate"]["code"], &d["talk"]["code"]),
+        (&json!("unsupported"), &json!("unsupported"))
+    );
+    assert_eq!(r["refused"]["talk"], "unknown key \"nope\"");
+    let r = c.ask(r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"f8","card":"off"}"#);
+    let r = &r["result"];
+    assert_eq!(r["bound"], json!(["dictate"]));
+    assert_eq!(r["refused"], json!({"talk": "the same key as dictate"}));
+    assert_eq!(r["detail"]["talk"], json!({"code": "same-key"}));
+    c.eof();
+}
+
+#[test]
+fn keys_are_free_while_one_is_recorded() {
+    let on = r#"{"id":5,"op":"pause-keys","on":true}"#;
+    let off = r#"{"id":5,"op":"pause-keys","on":false}"#;
+    let m = MockSway::start("");
+    let mut c = m.passive();
+    assert_eq!(
+        c.ask(on),
+        json!({"id": 5, "ok": true, "result": {}}),
+        "nothing is bound"
+    );
+    c.ask(ACTIVATE);
+    c.set_keys();
+    c.swallow(r#""escape""#);
+    let before = m.presses();
+    // It ends a running hold.
+    m.press("105");
+    c.lines(&["dictate true"]);
+    c.w.send(on);
+    c.lines(&["dictate false"]);
+    let free = || m.presses().is_empty() && m.state.lock().unwrap().watching() == 0;
+    assert!(wait_for(T, free), "{:?}", m.presses());
+    m.release("105");
+    // The app goes on asking for the keys of its card, and looks at the caps.
+    c.swallow(r#""escape","tab""#);
+    let keys = c.ask(r#"{"id":4,"op":"recheck"}"#)["result"]["keys"].clone();
+    assert_eq!(
+        keys["bound"],
+        json!(["dictate", "talk"]),
+        "what counts again soon"
+    );
+    m.event(0, &json!({"change": "reload"}));
+    std::thread::sleep(MS(300));
+    assert!(m.presses().is_empty());
+    assert_eq!(c.ask(off)["result"], json!({}));
+    let mut want = before.clone();
+    want.push("Tab".into());
+    assert_eq!(m.presses(), want);
+    m.press("105");
+    c.lines(&["dictate true"]);
+    m.release("105");
+    c.until(|v| v["ev"] == "hold");
+    // New keys end it as well.
+    c.ask(on);
+    c.ask(r#"{"id":1,"op":"set-keys","dictate":"f8","talk":"off","card":"off"}"#);
+    assert_eq!(m.presses(), ["74", "74", "Escape", "Tab"]);
+    // And the end of the process.
+    c.ask(on);
+    c.eof();
+    m.all_clean();
+}
+
+/// Takes a minute.
+#[test]
+fn a_recording_nobody_ends() {
+    let m = MockSway::start("");
+    let mut c = m.child();
+    c.set_keys();
+    c.ask(r#"{"id":5,"op":"pause-keys","on":true}"#);
+    std::thread::sleep(Duration::from_secs(58));
+    assert!(m.presses().is_empty());
+    assert!(wait_for(T, || m.presses().len() == 4));
 }

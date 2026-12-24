@@ -77,6 +77,18 @@ pub struct Entry<T> {
     pub data: T,
 }
 
+/// Another process has the lock.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another Claude is busy with the keys")
+    }
+}
+
+impl std::error::Error for Busy {}
+
 /// Held while reading and changing records and shared binds.
 pub struct Guarded(#[allow(dead_code)] File);
 
@@ -167,7 +179,7 @@ impl Records {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.dir.join(".lock"))?;
-        let until = Instant::now() + LOCK_WAIT;
+        let until = Instant::now() + crate::ax::patient(LOCK_WAIT);
         loop {
             match f.try_lock() {
                 Ok(()) => return Ok(Guarded(f)),
@@ -175,7 +187,7 @@ impl Records {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(anyhow!("another Claude is busy with the keys"));
+                    return Err(Busy.into());
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }

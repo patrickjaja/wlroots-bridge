@@ -13,6 +13,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Quick write on Wayland - hold keys, focused-field probe, clipboard over
   data-control, paste and placement of the card, as JSON lines. `doctor` reports
   it as `quickWrite`.
+- **`quick-write` on three more compositors**, each with what it offers for key
+  bindings (README has the table, `ready.caps.notes` the limits):
+  Umbriel (1.1.0) over its IPC; Wayfire (0.10 and newer) with its plugins `ipc`,
+  `ipc-rules`, `command` and `wm-actions`; niri newer than 26.04 (at the time of
+  writing its development branch) through one file that the user includes in the
+  niri configuration, with `quick-write-signal` as the internal command its
+  bindings start. What the user has to do first is a setup step
+  (`wayfire-plugins`, `niri-include`), now also in the `unavailable` line and in
+  `doctor` when Quick write is not available. A socket that belongs to the
+  current `WAYLAND_DISPLAY` decides which compositor it is when several are named
+  in the environment. `doctor.compositor` also says `umbriel` and `wayfire`.
+- **`quick-write`: other hold keys.** `set-keys` also takes the left modifiers,
+  pairs of left and right ones, F1 to F24, Pause, Scroll Lock, Insert and Menu.
+  `caps.holdKeys` says which of them a desktop can serve and whether applications
+  still get them; the answer of `set-keys` has a `detail` per role (code and owner of
+  a refused key, cost of a bound one). `pause-keys` lets go of all keys while the app
+  records a new one. Function keys need Wayfire 0.11: 0.10 crashes when the process
+  that waits for the release of a key ends before it.
 - **`ax-focused`** (`cu-atspi` `focused.v1`): the element with keyboard focus.
 
 ### Fixed
@@ -21,9 +39,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   desktop's accessibility switch off.** With `--ax-lease` every hold looks at the
   switch and turns it on again, and a probe that found nothing is repeated once
   after that.
+- **`quick-write` no longer pastes into a password field** that got the focus after
+  the app had looked: the field is read once more right before the keys
+  (`{"pasted":false,"reason":"a password field has the keyboard"}`).
+- **`quick-write` missed a screen lock while a dictation was being cleaned up or a
+  card was shown** (sway, Umbriel, Wayfire, niri): those desktops do not tell, and it
+  only looked during a hold.
+- `quick-write` on Wayfire: a letter typed within 150 ms after the hold key (Right
+  Ctrl + C) now keeps the hold from starting when the key stays down.
 - **Hyprland: a request of exactly 1023 bytes, or a multiple, no longer stops the
   desktop for 1.5 s** (`abort-watch` and everything else that talks to
   Hyprland). Hyprland waited for the rest of the request.
+- **sway: a profile no longer loses its Quick write keys when it cleans up after
+  another one** that was killed together with its guard process.
+- `quick-write` binds its keys again when the user gives a hold key back in the
+  configuration, and now also starts a hold with it; a `caps` line with `keys` tells.
+- `quick-write` tries again by itself when another profile was busy with the keys.
+- `quick-write` counts hyprlock as a screen locker on sway too.
+- `quick-write` on sway took a screen locker that had ended, but that its parent
+  never waited for, for a locked screen.
 - `doctor.abortWatch.consumes` was `true` on every sway. With sway's default
   keyboard grouping apps do get the Escape; it is `true` only with
   `keyboard_grouping none`.

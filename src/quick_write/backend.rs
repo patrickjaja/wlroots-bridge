@@ -1,5 +1,6 @@
 //! What Quick write needs from a compositor. One implementation per
-//! compositor family (`sway`); everything else in this module is shared.
+//! compositor (`sway`, `hypr`, `niri`, `umbriel`, `wayfire`); everything else in this
+//! module is shared.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -7,7 +8,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use super::hold::{Combo, KeyEvent, Roles};
-use super::proto::{Caps, Role, SwallowKey};
+use super::proto::{Caps, Refused, Role, SwallowKey};
 use crate::output::Rect;
 
 /// A window as the compositor's IPC reports it. Rects are global logical px.
@@ -93,6 +94,12 @@ pub trait Windows: Send + Sync {
         None
     }
 
+    /// Can a bind of the user depend on where on the keyboard Ctrl+V is pressed?
+    /// Asked when the keyboard layout cannot be read. `true`: yes, or not known.
+    fn position_matters(&self) -> bool {
+        true
+    }
+
     fn by_id(&self, id: u64) -> Result<Option<Win>> {
         Ok(self.list()?.into_iter().find(|w| w.id == id))
     }
@@ -133,10 +140,25 @@ pub type RawSink = Box<dyn Fn(Raw, Instant) + Send>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyReport {
     pub bound: Vec<Role>,
-    /// Role -> reason in plain words.
-    pub refused: BTreeMap<Role, String>,
+    pub refused: BTreeMap<Role, Refused>,
     /// What users should know about it, as sentences.
     pub notes: Vec<String>,
+}
+
+impl KeyReport {
+    /// None of the roles could be bound after all.
+    pub fn fail(&mut self, why: &str) {
+        for role in std::mem::take(&mut self.bound) {
+            self.refused.insert(role, why.to_owned().into());
+        }
+    }
+
+    /// One line for users per refused role.
+    pub fn problems(&self) -> impl Iterator<Item = String> {
+        self.refused
+            .iter()
+            .map(|(role, r)| format!("the {} key is off: {}", role.as_str(), r.why))
+    }
 }
 
 /// The stateful half: runtime binds and window rules. Main loop only. Every
@@ -150,6 +172,9 @@ pub trait Backend {
     fn set_keys(&mut self, roles: &Roles) -> KeyReport;
     /// Look again at what stood in the way of the asked-for roles.
     fn recheck(&mut self) -> KeyReport;
+    /// The last outcome, when the keys were bound again without a request (in
+    /// [`Self::refresh`] or [`Self::tick`]). Once.
+    fn bound_again(&mut self) -> Option<KeyReport>;
     /// Report every other key as [`KeyEvent::Stray`] while `held` are down
     /// (since `pressed`). The application must still get those keys. `Err`:
     /// a key can be missed, so the hold must not start.
@@ -172,11 +197,19 @@ pub trait Backend {
         Ok(())
     }
 
+    /// The HUD has the keyboard focus. For compositors where a click gives it
+    /// to a window that takes no clicks: hand it back to `target` unless
+    /// [`Self::hud_open`] allowed it. `true`: done.
+    fn hud_took_focus(&mut self, _target: u64) -> bool {
+        false
+    }
+
     /// Is the session locked? `None`: it cannot be told.
     fn locked(&self) -> Option<bool>;
 
     /// The compositor itself answers [`Self::locked`]. Otherwise it is only
-    /// asked during a hold, and until a lock that was seen has ended.
+    /// asked while Quick write is in use (a hold, a clean-up, a card), and
+    /// until a lock that was seen has ended.
     fn tells_lock(&self) -> bool {
         false
     }
