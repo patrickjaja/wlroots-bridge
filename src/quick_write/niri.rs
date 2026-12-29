@@ -17,10 +17,13 @@
 //! between: other keys, a reload without the binding, a locked session. The two
 //! programs can overtake each other ([`Edges`]).
 //!
-//! **Other keys during a hold** are bound when a hold key goes down, also with
-//! `pass-through`, and only then: they start a program each and come before
-//! shortcuts that other applications registered. Mouse buttons cannot be passed
-//! through, so they are not watched, and media keys are left out.
+//! **Other keys during a hold** are bound when a modifier hold key goes down,
+//! also with `pass-through`, and only then: they start a program each and come
+//! before shortcuts that other applications registered. niri revokes such an
+//! `xx-hotkey-v1` shortcut for good when it reads a binding for the same keys.
+//! So a hold of a function key or the like does not watch them, and those keys
+//! are the defaults here ([`DEFAULTS`]). Mouse buttons cannot be passed through,
+//! so they are not watched, and media keys are left out.
 //!
 //! **Which keyboard.** niri does not tell a virtual keyboard from a real one.
 //!
@@ -64,6 +67,8 @@ const WATCH_LATE: Duration = Duration::from_millis(230);
 const LOAD_WAIT: Duration = Duration::from_millis(900);
 /// How often records of killed processes are looked for.
 const CLEAN_EVERY: Duration = Duration::from_secs(5);
+/// The hold keys that count when the user chose none: dictate, talk, card.
+const DEFAULTS: [&str; 3] = ["f8", "f9", "f7"];
 
 // --------------------------------------------------------------------- IPC
 
@@ -812,11 +817,12 @@ fn read_signals(s: &UnixDatagram, instance: &str, sink: &SharedSink) {
 /// What users should know, in their words.
 pub fn notes() -> Vec<String> {
     [
-        "Clicking a mouse button while you hold the Quick write key does not cancel the dictation, nor does a key combination from your niri configuration. Pressing any other key does.",
+        "While you hold a function key, pressing another key or a mouse button does not cancel the dictation. With Ctrl, Shift or Alt as the Quick write key, another key does cancel it, but not a mouse button or a key combination from your niri configuration.",
         "The Quick write card is not shown above fullscreen apps on niri.",
         "A click on the Quick write bar, or close to it, does not reach the app below.",
-        "niri reads its configuration again whenever you press a Quick write key. If your desktop shell shows a message each time, turn that message off in the shell's settings.",
-        "While you hold a Quick write key, shortcuts that other apps registered themselves with the same modifier (for example Ctrl) do not work, and some of those apps have to be restarted to get them back. Shortcuts in your niri configuration are not affected.",
+        "niri reads its configuration again when the Quick write card opens or closes, and whenever you press Ctrl, Shift or Alt as a Quick write key. If your desktop shell shows a message each time, turn that message off in the shell's settings.",
+        "If Ctrl, Shift or Alt is your Quick write key, holding it takes away shortcuts that other apps registered themselves with the same modifier, and some of those apps have to be restarted to get them back. Function keys do not do this. Shortcuts in your niri configuration are not affected.",
+        "In apps that run through XWayland, dictation is copied instead of typed: niri does not tell which app such a window belongs to.",
     ]
     .map(str::to_owned)
     .into()
@@ -851,13 +857,20 @@ pub fn caps(setup: Vec<Setup>, more: Option<&str>) -> Caps {
         hud_over_fullscreen: false,
         window: true,
         field: false,
-        hold_keys: HoldKeys::new(&[
-            ("right-modifier", "shared"),
-            ("left-modifier", "shared"),
-            ("modifier-pair", "shared"),
-            ("function", "taken"),
-            ("function-high", "taken"),
-        ]),
+        hold_keys: HoldKeys {
+            defaults: Some(json!({
+                "dictate": DEFAULTS[0],
+                "talk": DEFAULTS[1],
+                "card": DEFAULTS[2],
+            })),
+            ..HoldKeys::new(&[
+                ("right-modifier", "shared"),
+                ("left-modifier", "shared"),
+                ("modifier-pair", "shared"),
+                ("function", "taken"),
+                ("function-high", "taken"),
+            ])
+        },
         notes: more.map(str::to_owned).into_iter().chain(notes()).collect(),
         setup,
     }
@@ -1118,6 +1131,12 @@ impl Backend for Niri {
     }
 
     fn watch(&mut self, held: &Combo, pressed: Instant) -> Result<()> {
+        // Watching takes shortcuts from other applications (see the top). The
+        // release of a key that is no modifier comes in any case, so such a
+        // hold can go without.
+        if !held.iter().any(|k| k.is_modifier()) {
+            return Ok(());
+        }
         self.held = held.clone();
         let all = conf::watch_binds(held, &self.names, &self.symbols, &self.taken);
         self.mine.watch = all.into_iter().filter(|b| self.free(b)).collect();
