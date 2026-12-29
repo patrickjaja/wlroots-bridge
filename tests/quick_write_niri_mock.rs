@@ -417,7 +417,7 @@ fn a_function_key_as_hold_key() {
 }
 
 #[test]
-fn a_function_key_hold_reloads_nothing() {
+fn a_function_key_hold_alone_reloads_nothing() {
     let m = Mock::start("26.12", "INCLUDE");
     let mut h = m.active();
     h.ask(r#""op":"set-keys","dictate":"f8","talk":"f9","card":"f7""#);
@@ -433,6 +433,26 @@ fn a_function_key_hold_reloads_nothing() {
     // Answered after the release was dealt with.
     h.ask(r#""op":"recheck""#);
     assert_eq!(m.loads(), before);
+}
+
+/// The app takes Escape while it listens: that, not the hold, costs the reloads.
+#[test]
+fn a_dictation_on_a_function_key_reloads_twice() {
+    let m = Mock::start("26.12", "INCLUDE");
+    let mut h = m.active();
+    h.ask(r#""op":"set-keys","dictate":"f8","talk":"f9","card":"f7""#);
+    h.ask(r#""op":"hud","action":"prepare""#);
+    let before = m.loads();
+    m.key("F8", "down");
+    h.hold("dictate", true);
+    h.ask(r#""op":"swallow-off""#);
+    h.ask(r#""op":"swallow","keys":["escape"]"#);
+    h.ask(r#""op":"hud","action":"show","owner":3"#);
+    h.ask(r#""op":"swallow","keys":["escape"]"#);
+    m.key("F8", "up");
+    h.hold("dictate", false);
+    h.ask(r#""op":"swallow-off""#);
+    assert_eq!(m.loads(), before + 2);
 }
 
 #[test]

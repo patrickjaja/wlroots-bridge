@@ -1016,10 +1016,14 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   with its `NIRI_SOCKET`, so that another niri's keys are ignored; 3 to 5 ms after
   the key. Press and release are two programs and can arrive the wrong way
   round: `Edges` sorts them.
-  - Other keys are bound while a hold key is down, by the first symbols of the
-    seat's keymap and as numbers (`Ctrl+0x61`): one name niri does not know would
-    cost the whole file. That is two reloads per press of a hold key. If the
-    bindings are not there within 230 ms the hold does not start.
+  - Other keys are bound while a modifier hold key is down, by the first symbols
+    of the seat's keymap and as numbers (`Ctrl+0x61`): one name niri does not know
+    would cost the whole file. That is two reloads per press of such a key. If the
+    bindings are not there within 230 ms the hold does not start. A hold of a
+    function key or another key that is no modifier does not bind them: niri
+    reports its release in any case. Such a hold is only cancelled by a taken key
+    (Escape) or another hold key. The app takes Escape while it listens, so with
+    any hold key a dictation costs two reloads for that.
   - niri binds symbols, not keys. When another key has the same symbol (Caps Lock
     as a second AltGr, the Neo layout) the hold key is refused.
   - A key the user's configuration binds is refused, never overridden; the files
@@ -1028,8 +1032,11 @@ placement, exit paths). `proto.rs` and `hold.rs` depend on nothing else here.
   - If niri refuses the file, it is emptied and niri asked again. Still an error:
     then the user's configuration has one, and the reason says so.
   - Bindings come before shortcuts that apps registered themselves. During a hold
-    those with the same modifier do not work, and niri revokes the ones made with
-    `xx-hotkey-v1` for good (measured).
+    of Ctrl, Shift or Alt those with the same modifier do not work, and niri
+    revokes the ones made with `xx-hotkey-v1` for good (measured). That is why
+    `caps.holdKeys.defaults` names F8, F9 and F7 here. An app's own shortcut on a
+    hold key, or on a key the card takes (Page Up, Page Down, Ctrl+Return), is
+    revoked in the same way.
   - A window rule places the card, because niri does not tell what panels take; its
     bottom centre is remembered for later changes of its size. niri focuses a
     window on a click even where it has no input region: the focus is handed back

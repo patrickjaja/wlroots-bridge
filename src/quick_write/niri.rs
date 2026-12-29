@@ -817,11 +817,12 @@ fn read_signals(s: &UnixDatagram, instance: &str, sink: &SharedSink) {
 /// What users should know, in their words.
 pub fn notes() -> Vec<String> {
     [
-        "While you hold a function key, pressing another key or a mouse button does not cancel the dictation. With Ctrl, Shift or Alt as the Quick write key, another key does cancel it, but not a mouse button or a key combination from your niri configuration.",
-        "The Quick write card is not shown above fullscreen apps on niri.",
-        "A click on the Quick write bar, or close to it, does not reach the app below.",
-        "niri reads its configuration again when the Quick write card opens or closes, and whenever you press Ctrl, Shift or Alt as a Quick write key. If your desktop shell shows a message each time, turn that message off in the shell's settings.",
-        "If Ctrl, Shift or Alt is your Quick write key, holding it takes away shortcuts that other apps registered themselves with the same modifier, and some of those apps have to be restarted to get them back. Function keys do not do this. Shortcuts in your niri configuration are not affected.",
+        "While you hold a function key, only Escape (unless your niri configuration uses it) and another Quick write key cancel the dictation, not other keys or mouse buttons. With Ctrl, Shift or Alt as the Quick write key, another key does cancel it, but not a mouse button or a key combination from your niri configuration.",
+        "Above a fullscreen app niri shows only the Quick write card for Type. The bar for Dictate and Speak and the draft that Speak shows are hidden there; a dictation is still written.",
+        "A click on the Quick write bar, or in the area around it (about 500 by 600 pixels), does not reach the app below.",
+        "niri reads its configuration again when a dictation or a Quick write card starts and ends, and two more times at every press of Ctrl, Shift or Alt as the Quick write key, also a short one or one in a key combination such as Ctrl+C. If your desktop shell shows a message each time, turn that message off in the shell's settings.",
+        "If Ctrl, Shift or Alt is your Quick write key, every press of it, also a short one or one in a key combination such as Ctrl+C, takes away shortcuts that other apps registered themselves with the same modifier, and some of those apps have to be restarted to get them back. Function keys do not do this. Shortcuts in your niri configuration are not affected.",
+        "A shortcut that another app registered itself on a Quick write key, such as F8, is taken away as soon as Quick write is on. A card that uses Page Up, Page Down or Ctrl+Return takes away such a shortcut on that key too, until the app is restarted.",
         "In apps that run through XWayland, dictation is copied instead of typed: niri does not tell which app such a window belongs to.",
     ]
     .map(str::to_owned)

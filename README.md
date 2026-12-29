@@ -282,14 +282,14 @@ on Wayland. One process per app run; protocol 1, JSON lines,
 | Card without focus, bottom centre, focus on request | yes; not above a fullscreen app | yes, also above a fullscreen app |
 | Session lock (`locked`) | for swaylock, gtklock, waylock and hyprlock; ends a running hold | yes; ends a running hold |
 
-| | Umbriel (measured on 1.1.0 and on main of 2026-12-22) | Wayfire (0.10+, measured on 0.10.1 and 0.11.0) | niri (newer than 26.04, measured on its development branch, c8c137d) |
+| | Umbriel (measured on 1.1.0 and on main of 2026-12-22) | Wayfire (0.10+, measured on 0.10.1 and 0.11.0) | niri (26.12 or newer, measured on 26.12) |
 |---|---|---|---|
 | Hold Right Ctrl / Right Shift / Right Alt (and pairs) | yes; the app gets the modifier (Right Ctrl + C copies), not the key press itself | as on Umbriel; no pairs with Right Alt | yes; the app still gets the key |
-| Another key ends the hold (`stray`) | keys and the wheel; mouse buttons are not seen | keys and mouse buttons, not while the mouse is moving | keys; mouse buttons, media keys and the user's own key combinations are not seen |
+| Another key ends the hold (`stray`) | keys and the wheel; mouse buttons are not seen | keys and mouse buttons, not while the mouse is moving | with Ctrl, Shift or Alt as hold key: keys; mouse buttons, media keys and the user's own key combinations are not seen. With a function key: only Escape while it is taken, and the other hold keys |
 | End of the hold after a stray | at the real release | at the real release | at the real release |
 | Take Escape / Return / Tab / page keys for the card | yes, except while AltGr is down | yes, except while AltGr is down | yes |
 | Clipboard without focus (data-control) | yes | yes | yes |
-| Card without focus, bottom centre, focus on request | yes, also above a fullscreen app; always on the pointer's screen | yes, also above a fullscreen app; it has the focus for a moment when it appears | yes; not above a fullscreen app |
+| Card without focus, bottom centre, focus on request | yes, also above a fullscreen app; always on the pointer's screen | yes, also above a fullscreen app; it has the focus for a moment when it appears | yes; above a fullscreen app only the card that has the keyboard (Type) is shown, not the bar and not a card without focus |
 | Session lock (`locked`) | for swaylock, gtklock, waylock and hyprlock; any locker through logind's `LockedHint`, which Umbriel sets after 1.1.0; ends a running hold | for swaylock, gtklock, waylock and hyprlock; no hold starts and nothing is pasted under any locker | for swaylock, gtklock, waylock and hyprlock, and what logind says; ends a running hold |
 | The user has to | nothing | turn on the plugins `ipc`, `ipc-rules`, `command` and `wm-actions` | add one line to the configuration (below) |
 
@@ -310,6 +310,10 @@ With an `hyprland.conf`: when the user binds such a `taken` key with `hyprctl ke
 while Quick write has it, the helper gives it up (`owned`), but its own bind stays in
 Hyprland. That key then reaches no app, also after the helper has ended, until the
 configuration is reloaded.
+
+`caps.holdKeys.defaults` names the keys a desktop side would choose, per role. Only
+niri has them: `f8` (dictate), `f9` (talk), `f7` (card). The app uses them where the
+user chose no key.
 
 Names in `set-keys`: `right-control`, `right-shift`, `right-option`, `left-control`,
 `left-shift`, `left-option`, `f1` to `f24`, `pause`, `scroll-lock`, `insert`, `menu`,
@@ -387,7 +391,9 @@ include optional=true "/run/user/1000/claude-quick-write/niri.kdl"
 `quick-write` writes that file while it is active and empties it at the end; the
 user's own files are only read. Until the line is there `caps` says `keys: "none"`
 and `hud: "none"`. The bindings start `wlroots-bridge quick-write-signal`, an
-internal command that tells the running `quick-write` about a key.
+internal command that tells the running `quick-write` about a key. niri reads its
+configuration again each time the file changes: when the card's keys are taken or
+given back (Escape at every dictation), and twice more per hold of Ctrl, Shift or Alt.
 
 Tests: `tests/quick_write_mock.rs` (sway) and `tests/quick_write_{hypr,umbriel,wayfire,niri}_mock.rs`
 (mock compositor sockets), `tests/quick_write_detect.rs` (which compositor). Details:
