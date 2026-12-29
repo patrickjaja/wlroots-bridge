@@ -31,6 +31,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a refused key, cost of a bound one). `pause-keys` lets go of all keys while the app
   records a new one. Function keys need Wayfire 0.11: 0.10 crashes when the process
   that waits for the release of a key ends before it.
+- **`quick-write` on niri: F8, F9 and F7 as default hold keys**
+  (`caps.holdKeys.defaults`; thanks @kevclark, #5). A hold of a key that is no
+  modifier no longer binds all other keys, so other apps keep their own shortcuts
+  with Ctrl, Shift or Alt. Other keys then do not cancel the dictation, except
+  Escape and the other hold keys. niri still reads its configuration again at each
+  dictation, because the app takes Escape while it listens.
 - **`ax-focused`** (`cu-atspi` `focused.v1`): the element with keyboard focus.
 
 ### Fixed

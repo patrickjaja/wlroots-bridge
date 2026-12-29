@@ -59,6 +59,7 @@ fn serve(dir: &std::path::Path, mut c: UnixStream, subs: &Mutex<Vec<UnixStream>>
         }
         Some(other) => json!({ other: [] }),
         None if req.pointer("/Action/LoadConfigFile").is_some() => {
+            std::fs::write(dir.join("loads"), read("loads") + "load\n").unwrap();
             let refuse = read("refuse");
             let all = read("config.kdl") + &read("claude-quick-write/niri.kdl");
             let failed = !refuse.is_empty() && all.contains(refuse.trim());
@@ -120,6 +121,12 @@ impl Mock {
 
     fn text(&self) -> String {
         std::fs::read_to_string(self.file()).unwrap_or_default()
+    }
+
+    /// Reloads the helper asked for so far.
+    fn loads(&self) -> usize {
+        let text = std::fs::read_to_string(self.rt.path().join("loads"));
+        text.map_or(0, |t| t.lines().count())
     }
 
     fn env(&self) -> Vec<(&'static str, String)> {
@@ -392,12 +399,6 @@ fn a_function_key_as_hold_key() {
     };
     assert!(line("F8").contains("pass-through=false"));
     assert!(line("Control_L").contains("pass-through=true"));
-    m.key("F8", "down");
-    h.hold("dictate", true);
-    m.key("a", "down");
-    assert_eq!(h.w.expect(T)["ev"], "stray");
-    m.key("F8", "up");
-    h.hold("dictate", false);
     // Escape is the same binding with and without F8.
     m.key("F8", "down");
     h.hold("dictate", true);
@@ -413,4 +414,71 @@ fn a_function_key_as_hold_key() {
     assert!(!line("F8").is_empty() && !line("Escape").is_empty());
     h.w.signal("KILL");
     assert!(wait_for(T, || !m.text().contains("spawn")), "its guard");
+}
+
+#[test]
+fn a_function_key_hold_alone_reloads_nothing() {
+    let m = Mock::start("26.12", "INCLUDE");
+    let mut h = m.active();
+    h.ask(r#""op":"set-keys","dictate":"f8","talk":"f9","card":"f7""#);
+    h.ask(r#""op":"hud","action":"prepare""#);
+    let before = m.loads();
+    for (key, role) in [("F8", "dictate"), ("F9", "talk"), ("F7", "card")] {
+        m.key(key, "down");
+        h.hold(role, true);
+        assert!(m.words("a", "down").is_none() && m.words("Ctrl+a", "down").is_none());
+        m.key(key, "up");
+        h.hold(role, false);
+    }
+    // Answered after the release was dealt with.
+    h.ask(r#""op":"recheck""#);
+    assert_eq!(m.loads(), before);
+}
+
+/// The app takes Escape while it listens: that, not the hold, costs the reloads.
+#[test]
+fn a_dictation_on_a_function_key_reloads_twice() {
+    let m = Mock::start("26.12", "INCLUDE");
+    let mut h = m.active();
+    h.ask(r#""op":"set-keys","dictate":"f8","talk":"f9","card":"f7""#);
+    h.ask(r#""op":"hud","action":"prepare""#);
+    let before = m.loads();
+    m.key("F8", "down");
+    h.hold("dictate", true);
+    h.ask(r#""op":"swallow-off""#);
+    h.ask(r#""op":"swallow","keys":["escape"]"#);
+    h.ask(r#""op":"hud","action":"show","owner":3"#);
+    h.ask(r#""op":"swallow","keys":["escape"]"#);
+    m.key("F8", "up");
+    h.hold("dictate", false);
+    h.ask(r#""op":"swallow-off""#);
+    assert_eq!(m.loads(), before + 2);
+}
+
+#[test]
+fn a_modifier_hold_and_the_card_keys_reload() {
+    let m = Mock::start("26.12", "INCLUDE");
+    let mut h = m.active();
+    h.ask(HOLDS);
+    let before = m.loads();
+    m.key("Control_R", "down");
+    h.hold("dictate", true);
+    m.key("Control_R", "up");
+    h.hold("dictate", false);
+    assert!(wait_for(T, || m.loads() == before + 2), "watch and unwatch");
+    h.ask(r#""op":"swallow","keys":["escape"]"#);
+    assert_eq!(m.loads(), before + 3, "the card opens");
+    h.ask(r#""op":"swallow","keys":[]"#);
+    assert_eq!(m.loads(), before + 4, "the card closes");
+}
+
+#[test]
+fn niri_names_function_keys_as_its_own() {
+    let m = Mock::start("26.12", "INCLUDE");
+    let h = Helper { w: m.spawn() };
+    let v = h.until(|v| v["ev"] == "ready");
+    assert_eq!(
+        v["caps"]["holdKeys"]["defaults"],
+        json!({"dictate": "f8", "talk": "f9", "card": "f7"})
+    );
 }
